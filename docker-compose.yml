@@ -3,8 +3,11 @@
 #
 # The relay builds unmodified from the official stablyai/orca repository (MIT) with its own
 # Dockerfile. The pin is the release tag of the Orca desktop version this was validated
-# against (v1.4.259). The relay shares its wire contract with the desktop and mobile
+# against (v1.4.292). The relay shares its wire contract with the desktop and mobile
 # apps, so move the pin together with Orca upgrades. See README "Upgrading".
+# The pin is updated by scripts/update-relay-pin.sh (see also scripts/build.sh);
+# the build itself never floats to latest, so a given commit always builds the
+# same relay image.
 
 services:
   auth:
@@ -42,7 +45,7 @@ services:
     build:
       # tag + checksum: BuildKit fetches the release tag and refuses to build if it no longer
       # points at this exact commit.
-      context: "https://github.com/stablyai/orca.git?tag=v1.4.259&checksum=980c0024741812bd7ae934c0c22144d9926a784e&subdir=cloud"
+      context: "https://github.com/stablyai/orca.git?tag=v1.4.292&checksum=b79050f0c0f944753ce491127937d607900b5fd1&subdir=cloud"
       dockerfile: apps/relay/Dockerfile
     restart: unless-stopped
     depends_on:

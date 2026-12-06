@@ -1,0 +1,40 @@
+name: Bump relay pin
+
+# Weekly (and on demand) check for a new Orca desktop release. When
+# scripts/update-relay-pin.sh finds one, open a PR bumping the pin in
+# docker-compose.yml. The pin itself stays pinned in the compose file, so
+# builds remain reproducible; only this workflow moves it, deterministically.
+# The Docker images CI on the resulting PR verifies the new pin builds.
+on:
+  schedule:
+    - cron: "0 3 * * 1" # Mondays 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update relay pin
+        run: scripts/update-relay-pin.sh
+
+      - name: Open PR if the pin changed
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: chore/bump-relay-pin
+          delete-branch: true
+          commit-message: "chore: bump relay pin"
+          title: "chore: bump relay pin to latest Orca release"
+          body: |
+            Bumps the relay pin in `docker-compose.yml` to the latest
+            `stablyai/orca` desktop release, via
+            `scripts/update-relay-pin.sh`.
+
+            The Docker images CI on this PR verifies the new pin builds.
+            Move the pin together with Orca desktop upgrades, and pair a
+            phone before rolling it out (see README "Upgrading").

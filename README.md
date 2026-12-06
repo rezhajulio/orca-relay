@@ -141,8 +141,14 @@ All commands run on the VPS, from this repo's directory.
 3. **Build and start.**
 
    ```sh
-   docker compose up -d --build
+   scripts/build.sh
    ```
+
+   This first updates the relay pin in `docker-compose.yml` to the latest
+   Orca desktop release (`scripts/update-relay-pin.sh`, a no-op when already
+   latest), then runs `docker compose up -d --build`. It is safe to re-run:
+   a second run changes nothing unless a new Orca release exists, and the
+   volumes are preserved.
 
    The first build takes roughly 10 to 15 minutes. The relay image clones the Orca monorepo
    shallowly and runs `pnpm install`. On a shared host, prefix with `nice -n 15`.
@@ -282,15 +288,28 @@ Useful log lines:
 ### Upgrading
 
 The relay build context pins a release tag of `stablyai/orca` plus its commit checksum: the tag
-of the desktop version this was validated against (`v1.4.259`). The relay shares its wire contract with the
-desktop and mobile apps, so move the pin together with Orca upgrades, not ahead of them:
+of the desktop version this was validated against (`v1.4.292`). The relay shares its wire contract with the
+desktop and mobile apps, so move the pin together with Orca upgrades, not ahead of them.
 
-1. Find the commit a release tag points to:
-   `git ls-remote https://github.com/stablyai/orca.git 'refs/tags/v<version>^{}'`.
-2. In the `relay` build context of `docker-compose.yml`, set `tag=` to the new tag and
-   `checksum=` to that commit. BuildKit refuses to build if the tag stops pointing at it.
-3. `docker compose up -d --build relay`, then check the relay log for `"ready":true`.
-4. Sign in on a desktop and pair a phone before rolling it out to the team.
+The pin is the source of truth, and the build itself never floats to latest:
+a floating build would not be idempotent, the same commit could build a
+different relay image on different days. Instead, the pin is moved
+deterministically, and only by one of these:
+
+- `scripts/build.sh` — updates the pin, then builds. Use this for a normal deploy.
+- `scripts/update-relay-pin.sh` — updates the pin only, no build.
+  `scripts/update-relay-pin.sh --check` exits 0 when already latest, 1 when
+  an update is available. `scripts/update-relay-pin.sh --version vX.Y.Z`
+  pins a specific release instead (for a rollback, or to hold back).
+  Re-running it is a no-op when already at the target version.
+- Weekly CI (`.github/workflows/bump-relay-pin.yml`, Mondays 03:00 UTC, plus
+  manual run) — runs the updater and opens a PR when the pin changed. The
+  Docker images CI on that PR verifies the new pin builds before merging.
+
+After a pin change:
+
+1. `scripts/build.sh` (or `docker compose up -d --build relay`), then check the relay log for `"ready":true`.
+2. Sign in on a desktop and pair a phone before rolling it out to the team.
 
 ## Troubleshooting
 
@@ -325,6 +344,10 @@ npm test        # Node 24, no dependencies
 The tests cover the PKCE exchange, relay token claims, per-user isolation, refresh rotation and
 replay handling, throttling, and revocation.
 
+CI (`.github/workflows/docker.yml`) runs on every push to `main` and every pull
+request: auth tests, `docker compose config`, and a build of both the `auth`
+and `relay` images. It is build-only, nothing is pushed to a registry.
+
 ## Repository layout
 
 | Path | Purpose |
@@ -335,5 +358,9 @@ replay handling, throttling, and revocation.
 | `scripts/init-env.sh` | Create `.env` with fresh secrets. |
 | `scripts/install-nginx.sh` | Install the nginx vhosts and reload nginx. |
 | `scripts/user.sh` | Manage users in the running auth container. |
+| `scripts/update-relay-pin.sh` | Bump the relay pin to the latest Orca release (idempotent; `--check`, `--version`). |
+| `scripts/build.sh` | Update the relay pin, then `docker compose up -d --build` (safe to re-run). |
 | `scripts/orca-with-relay.sh` | macOS launcher that points Orca at your auth and relay. |
+| `.github/workflows/docker.yml` | CI: auth tests + build both Docker images on PR/push (build-only). |
+| `.github/workflows/bump-relay-pin.yml` | Weekly CI: bump the relay pin and open a PR when it changed. |
 | `.env.example` | Variable template with blank secrets. |
