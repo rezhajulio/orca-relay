@@ -4,7 +4,9 @@ name: Bump relay pin
 # scripts/update-relay-pin.sh finds one, open a PR bumping the pin in
 # docker-compose.yml. The pin itself stays pinned in the compose file, so
 # builds remain reproducible; only this workflow moves it, deterministically.
-# The Docker images CI on the resulting PR verifies the new pin builds.
+# PRs opened with the default GITHUB_TOKEN do not trigger pull_request
+# workflows, so this workflow dispatches the Docker images CI (docker.yml,
+# workflow_dispatch) on the bump branch itself. The result shows on the PR.
 on:
   schedule:
     - cron: "0 3 * * 1" # Mondays 03:00 UTC
@@ -13,6 +15,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write # to dispatch the Docker images CI on the bump branch
 
 jobs:
   bump:
@@ -24,6 +27,7 @@ jobs:
         run: scripts/update-relay-pin.sh
 
       - name: Open PR if the pin changed
+        id: cpr
         uses: peter-evans/create-pull-request@v7
         with:
           branch: chore/bump-relay-pin
@@ -35,6 +39,13 @@ jobs:
             `stablyai/orca` desktop release, via
             `scripts/update-relay-pin.sh`.
 
-            The Docker images CI on this PR verifies the new pin builds.
+            The Docker images CI is dispatched on this branch by the workflow
+            and verifies the new pin builds.
             Move the pin together with Orca desktop upgrades, and pair a
             phone before rolling it out (see README "Upgrading").
+
+      - name: Run Docker images CI on the bump branch
+        if: steps.cpr.outputs.pull-request-operation == 'created' || steps.cpr.outputs.pull-request-operation == 'updated'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run docker.yml --ref chore/bump-relay-pin
