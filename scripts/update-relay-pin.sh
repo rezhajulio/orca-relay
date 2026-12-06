@@ -83,6 +83,7 @@ sed "s|tag=${current_tag}&checksum=${current_sum}|tag=${version}\\&checksum=${ch
   "$COMPOSE" > "$tmp"
 grep -q "tag=${version}&checksum=${checksum}" "$tmp" || {
   echo "failed to rewrite the relay pin in $COMPOSE" >&2; exit 1; }
-mv "$tmp" "$COMPOSE"
+# Overwrite in place: mktemp files are 0600 and mv would change the mode.
+cat "$tmp" > "$COMPOSE"
 trap - EXIT
 echo "updated relay pin: $current_tag -> $version ($checksum)"

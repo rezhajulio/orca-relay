@@ -144,11 +144,8 @@ All commands run on the VPS, from this repo's directory.
    scripts/build.sh
    ```
 
-   This first updates the relay pin in `docker-compose.yml` to the latest
-   Orca desktop release (`scripts/update-relay-pin.sh`, a no-op when already
-   latest), then runs `docker compose up -d --build`. It is safe to re-run:
-   a second run changes nothing unless a new Orca release exists, and the
-   volumes are preserved.
+   This builds at the pin in `docker-compose.yml` and does not move it (see
+   "Upgrading" to bump it). It is safe to re-run: the volumes are preserved.
 
    The first build takes roughly 10 to 15 minutes. The relay image clones the Orca monorepo
    shallowly and runs `pnpm install`. On a shared host, prefix with `nice -n 15`.
@@ -296,7 +293,7 @@ a floating build would not be idempotent, the same commit could build a
 different relay image on different days. Instead, the pin is moved
 deterministically, and only by one of these:
 
-- `scripts/build.sh` — updates the pin, then builds. Use this for a normal deploy.
+- `scripts/build.sh` — builds and starts at the current pin, without moving it. Use this for a normal deploy.
 - `scripts/update-relay-pin.sh` — updates the pin only, no build.
   `scripts/update-relay-pin.sh --check` exits 0 when already latest, 1 when
   an update is available. `scripts/update-relay-pin.sh --version vX.Y.Z`
@@ -359,7 +356,7 @@ and `relay` images. It is build-only, nothing is pushed to a registry.
 | `scripts/install-nginx.sh` | Install the nginx vhosts and reload nginx. |
 | `scripts/user.sh` | Manage users in the running auth container. |
 | `scripts/update-relay-pin.sh` | Bump the relay pin to the latest Orca release (idempotent; `--check`, `--version`). |
-| `scripts/build.sh` | Update the relay pin, then `docker compose up -d --build` (safe to re-run). |
+| `scripts/build.sh` | `docker compose up -d --build` at the current pin (safe to re-run). |
 | `scripts/orca-with-relay.sh` | macOS launcher that points Orca at your auth and relay. |
 | `.github/workflows/docker.yml` | CI: auth tests + build both Docker images on PR/push (build-only). |
 | `.github/workflows/bump-relay-pin.yml` | Weekly CI: bump the relay pin and open a PR when it changed. |

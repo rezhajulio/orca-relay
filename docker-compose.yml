@@ -5,7 +5,7 @@
 # Dockerfile. The pin is the release tag of the Orca desktop version this was validated
 # against (v1.4.292). The relay shares its wire contract with the desktop and mobile
 # apps, so move the pin together with Orca upgrades. See README "Upgrading".
-# The pin is updated by scripts/update-relay-pin.sh (see also scripts/build.sh);
+# The pin is updated by scripts/update-relay-pin.sh (build.sh does not move it);
 # the build itself never floats to latest, so a given commit always builds the
 # same relay image.
 
