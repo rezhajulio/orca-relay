@@ -6,7 +6,7 @@ their own email and password.
 
 - **Relay:** the official relay from [`stablyai/orca`](https://github.com/stablyai/orca)
   (`cloud/apps/relay`, MIT), built unmodified from a pinned release commit.
-- **Sign-in:** a small service in this repo (`auth/`) that stands in for Orca Cloud's private
+- **Sign-in:** a small Bun service in this repo (`auth/`) that stands in for Orca Cloud's private
   sign-in. No dependencies, SQLite storage, per-user accounts, revocable sessions.
 - **Edge:** the nginx and certbot that already run on the host.
 
@@ -116,7 +116,7 @@ refresh.
 - Two DNS A records to the VPS, for example `auth.example.com` and `relay.example.com`, with no
   CDN or proxy in front.
 - Region: a Hong Kong or Singapore VPS avoids the problems a mainland China VPS has with Docker
-  Hub and GitHub (the build pulls `node:24-alpine` and `busybox`, clones the Orca repository and
+  Hub and GitHub (the relay build pulls `node:24-alpine` and `busybox`, clones the Orca repository and
   runs `pnpm install`). A domain on ports 80/443 in mainland China also needs an ICP filing.
 - On the Mac: the Orca desktop app. The launcher script is macOS only.
 
@@ -285,7 +285,7 @@ Useful log lines:
 ### Upgrading
 
 The relay build context pins a release tag of `stablyai/orca` plus its commit checksum: the tag
-of the desktop version this was validated against (`v1.4.292`). The relay shares its wire contract with the
+of the desktop version this was validated against (`v1.4.293`). The relay shares its wire contract with the
 desktop and mobile apps, so move the pin together with Orca upgrades, not ahead of them.
 
 The pin is the source of truth, and the build itself never floats to latest:
@@ -335,7 +335,7 @@ After a pin change:
 
 ```sh
 cd auth
-npm test        # Node 24, no dependencies
+bun test        # Bun 1.4.5, no dependencies
 ```
 
 The tests cover the PKCE exchange, relay token claims, per-user isolation, refresh rotation and
@@ -343,7 +343,14 @@ replay handling, throttling, and revocation.
 
 CI (`.github/workflows/docker.yml`) runs on every push to `main` and every pull
 request: auth tests, `docker compose config`, and a build of both the `auth`
-and `relay` images. It is build-only, nothing is pushed to a registry.
+and `relay` images. After a successful push to `main`, it publishes
+`ghcr.io/rezhajulio/orca-relay-auth:latest` and
+`ghcr.io/rezhajulio/orca-relay:latest`. Pull requests only build and test; they
+do not publish. GHCR packages start private. After the first push creates both
+packages, open each under the repository's **Packages**, choose **Package settings**
+> **Change visibility** > **Public**, enter the package name, and confirm. Public
+visibility cannot be reversed. Until both packages are public, a VPS needs GHCR
+authentication to pull them.
 
 ## Repository layout
 
@@ -358,6 +365,6 @@ and `relay` images. It is build-only, nothing is pushed to a registry.
 | `scripts/update-relay-pin.sh` | Bump the relay pin to the latest Orca release (idempotent; `--check`, `--version`). |
 | `scripts/build.sh` | `docker compose up -d --build` at the current pin (safe to re-run). |
 | `scripts/orca-with-relay.sh` | macOS launcher that points Orca at your auth and relay. |
-| `.github/workflows/docker.yml` | CI: auth tests + build both Docker images on PR/push (build-only). |
+| `.github/workflows/docker.yml` | CI: auth tests + build both images on PR/push; publish both to GHCR on main. |
 | `.github/workflows/bump-relay-pin.yml` | Weekly CI: bump the relay pin and open a PR when it changed. |
 | `.env.example` | Variable template with blank secrets. |

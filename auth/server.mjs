@@ -38,7 +38,7 @@ const port = Number(env('PORT', '8080'))
 server.listen(port, '::', () => {
   console.log(`[orca-auth] listening on ${port}, issuer ${issuer}, kid ${kid}, users ${store.users().length}`)
   if (store.users().length === 0) {
-    console.warn('[orca-auth] no users yet: run `node admin.mjs user add <email>` inside this container')
+    console.warn('[orca-auth] no users yet: run `bun admin.mjs user add <email>` inside this container')
   }
 })
 

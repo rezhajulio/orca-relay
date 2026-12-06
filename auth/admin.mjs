@@ -1,5 +1,5 @@
 // User administration. Run inside the container:
-//   docker compose exec auth node admin.mjs <command>
+//   docker compose exec auth bun admin.mjs <command>
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Writable } from 'node:stream'
@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto'
 import { hashPassword } from './src/crypto.mjs'
 import { openStore } from './src/store.mjs'
 
-const USAGE = `usage: node admin.mjs <command>
+const USAGE = `usage: bun admin.mjs <command>
 
   user add <email> [--name <display name>] [--generate]
   user passwd <email> [--generate]
