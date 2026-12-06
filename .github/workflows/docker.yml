@@ -1,9 +1,7 @@
 name: Docker images
 
-# Build-only CI: verifies the auth and relay images build from this commit.
-# Nothing is pushed to a registry and no secrets are used, so this is safe
-# to run on pull requests from forks. The relay build clones stablyai/orca
-# and runs pnpm install, so it takes roughly 10-15 minutes.
+# Build and test on every PR; publish images to GHCR only after a push to main.
+# The relay build clones stablyai/orca and runs pnpm install, so it takes roughly 10-15 minutes.
 on:
   push:
     branches: [main]
@@ -33,11 +31,13 @@ jobs:
           test -x scripts/update-relay-pin.sh
           test -x scripts/build.sh
 
-      - name: Auth tests
-        uses: actions/setup-node@v4
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          node-version: 24
-      - run: cd auth && npm test
+          bun-version: 1.4.5
+
+      - name: Auth tests
+        run: cd auth && bun test
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -45,8 +45,35 @@ jobs:
       - name: Validate compose file
         run: docker compose config -q
 
-      - name: Build auth image
-        run: docker build -t orca-relay-auth:ci ./auth
+      - name: Build images
+        run: docker compose build auth relay
 
-      - name: Build relay image
-        run: docker compose build relay
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Dummy values only so Docker Compose can interpolate the file; the build does not read them.
+      AUTH_DOMAIN: auth.example.com
+      RELAY_DOMAIN: relay.example.com
+      AUTH_SIGNING_KEY: dummy
+      RELAY_ASSIGNMENT_SIGNING_KEY: "0000000000000000000000000000000000000000000000000000000000000000"
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish images
+        run: docker compose build --push auth relay

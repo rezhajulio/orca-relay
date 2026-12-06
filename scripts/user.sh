@@ -7,4 +7,4 @@ set -eu
 cd "$(dirname "$0")/.."
 # -it gives the hidden password prompt a terminal; piped stdin works without one.
 if [ -t 0 ]; then tty=-it; else tty=-i; fi
-exec docker compose exec $tty auth node admin.mjs user "$@"
+exec docker compose exec $tty auth bun admin.mjs user "$@"
