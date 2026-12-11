@@ -30,14 +30,16 @@ CREATE TABLE IF NOT EXISTS server_sign_in_requests (
   claim_token_hash TEXT NOT NULL,
   user_code TEXT NOT NULL UNIQUE,
   client_id TEXT NOT NULL,
-  scope TEXT,
   code_challenge TEXT NOT NULL,
   state TEXT NOT NULL,
   nonce TEXT,
-  local_profile_id TEXT,
   machine_label TEXT,
   machine_platform TEXT,
+  -- JSON: the account the host is moving from, so the approval page can warn about it.
+  move_context TEXT,
   status TEXT NOT NULL DEFAULT 'pending',
+  -- The one token value this file holds: the single-use authorization code, because the polling
+  -- host reads it back out. It is PKCE-bound, spent on first use, and expires in five minutes.
   auth_code TEXT,
   redirect_uri TEXT,
   created_at INTEGER NOT NULL,
@@ -47,11 +49,31 @@ CREATE TABLE IF NOT EXISTS server_sign_in_requests (
 CREATE INDEX IF NOT EXISTS server_sign_in_expires ON server_sign_in_requests(expires_at);
 `
 
-/** Times are Unix milliseconds. Only token hashes are stored, never token values. */
+/** Brings a database written by an older build up to the schema above. */
+function migrate(db) {
+  const columns = new Set(
+    db.prepare('PRAGMA table_info(server_sign_in_requests)').all().map((column) => column.name)
+  )
+  if (!columns.has('move_context')) {
+    db.exec('ALTER TABLE server_sign_in_requests ADD COLUMN move_context TEXT')
+  }
+  // Earlier builds stored these two fields and never read them back.
+  for (const column of ['scope', 'local_profile_id']) {
+    if (!columns.has(column)) continue
+    try {
+      db.exec(`ALTER TABLE server_sign_in_requests DROP COLUMN ${column}`)
+    } catch {
+      // SQLite older than 3.35 cannot drop a column; an empty nullable one is harmless.
+    }
+  }
+}
+
+/** Times are Unix milliseconds. Long-lived tokens are stored only as hashes. */
 export function openStore(path) {
   const db = new DatabaseSync(path)
   db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;')
   db.exec(SCHEMA)
+  migrate(db)
 
   const q = {
     userById: db.prepare('SELECT * FROM users WHERE id = ?'),
@@ -86,9 +108,9 @@ export function openStore(path) {
     ),
     insertServerSignIn: db.prepare(
       `INSERT INTO server_sign_in_requests (
-        id, claim_token_hash, user_code, client_id, scope, code_challenge, state, nonce,
-        local_profile_id, machine_label, machine_platform, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        id, claim_token_hash, user_code, client_id, code_challenge, state, nonce,
+        machine_label, machine_platform, move_context, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ),
     serverSignInById: db.prepare('SELECT * FROM server_sign_in_requests WHERE id = ?'),
     serverSignInByCode: db.prepare('SELECT * FROM server_sign_in_requests WHERE user_code = ?'),
@@ -136,13 +158,12 @@ export function openStore(path) {
         req.claimTokenHash,
         req.userCode,
         req.clientId,
-        req.scope ?? null,
         req.codeChallenge,
         req.state,
         req.nonce ?? null,
-        req.localProfileId ?? null,
         req.machineLabel ?? null,
         req.machinePlatform ?? null,
+        req.moveContext ?? null,
         req.now,
         req.expiresAt
       )

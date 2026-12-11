@@ -17,6 +17,8 @@ const SERVER_SIGN_IN_TTL_S = 10 * 60
 const SERVER_SIGN_IN_INTERVAL_S = 3
 const SERVER_SIGN_IN_RETENTION_MS = 60 * 60 * 1000
 const MAX_PENDING_CODES = 1000
+// Pending requests one address may hold at once, so one caller cannot fill the pool above.
+const MAX_PENDING_PER_CLIENT = 5
 const MAX_BODY = 64 * 1024
 const LOOPBACK_CALLBACK = /^http:\/\/127\.0\.0\.1:\d{1,5}\/auth\/callback$/
 const B64U = /^[A-Za-z0-9_-]+$/
@@ -78,7 +80,13 @@ export function createApp({
       .filter(Boolean)
   ])
   const throttle = new LoginThrottle(now)
+  // Starting a sign-in is limited with its own instance: a host that retries its start must not
+  // lock the browser's approval form out from the same address.
+  const startThrottle = new LoginThrottle(now)
   const codes = new Map()
+  // Pending server sign-ins per client address. Kept in memory on purpose: a restart only forgets
+  // the counts, and the rows themselves expire on their own.
+  const pendingByClient = new Map()
   let dummyHash
 
   const nowS = () => Math.floor(now() / 1000)
@@ -258,19 +266,81 @@ button{background:#eee;color:#111;cursor:pointer}p{color:#f77;margin:0}</style>
     return actual.length === expected.length && timingSafeEqual(actual, expected)
   }
 
+  /** Counts a request start against the caller's address the way a failed sign-in counts, so a loop
+   *  of unauthenticated POSTs cannot fill the pending pool. The account key is scoped to the
+   *  address: one busy host must not delay anyone else's sign-in. */
+  function limitServerSignInStart(req, res) {
+    const ip = clientIp(req)
+    const account = `server-sign-in:${ip}`
+    const wait = startThrottle.check(ip, account)
+    if (wait > 0) {
+      res.setHeader('retry-after', String(Math.ceil(wait / 1000)))
+      throw new HttpError(429, 'too_many_requests')
+    }
+    startThrottle.failure(ip, account)
+    return ip
+  }
+
+  /** Pending requests this address started inside the current request lifetime. */
+  function assertPendingCapacity(ip, res) {
+    const entry = pendingByClient.get(ip)
+    if (!entry) return
+    const elapsed = now() - entry.first
+    if (elapsed >= SERVER_SIGN_IN_TTL_S * 1000) {
+      pendingByClient.delete(ip)
+      return
+    }
+    if (entry.count < MAX_PENDING_PER_CLIENT) return
+    // The address gets its slots back as its pending requests expire.
+    res.setHeader('retry-after', String(Math.ceil((SERVER_SIGN_IN_TTL_S * 1000 - elapsed) / 1000)))
+    throw new HttpError(429, 'too_many_requests')
+  }
+
+  function notePendingForClient(ip) {
+    const at = now()
+    const entry = pendingByClient.get(ip)
+    if (!entry || at - entry.first >= SERVER_SIGN_IN_TTL_S * 1000) {
+      if (pendingByClient.size >= 10_000) pendingByClient.delete(pendingByClient.keys().next().value)
+      pendingByClient.set(ip, { count: 1, first: at })
+      return
+    }
+    entry.count += 1
+  }
+
+  /** A form post from another site must not approve or cancel a pending sign-in. Browsers send
+   *  Origin on a cross-site post; a post from our own page may send neither header. */
+  function assertSameSitePost(req) {
+    const origin = req.headers.origin
+    if (origin !== undefined) {
+      if (origin !== issuer) throw new HttpError(403, 'forbidden')
+      return
+    }
+    const referer = req.headers.referer
+    if (referer === undefined) return
+    let refererOrigin = null
+    try {
+      refererOrigin = new URL(referer).origin
+    } catch {
+      refererOrigin = null
+    }
+    if (refererOrigin !== issuer) throw new HttpError(403, 'forbidden')
+  }
+
   function serverVerifyPage({
     code = '',
     lockedCode = false,
     machineLabel = null,
     machinePlatform = null,
+    moveWarning = null,
     email = '',
     message = ''
   }) {
     const hostParts = [machineLabel, machinePlatform].filter(Boolean)
     const hostMeta = hostParts.length > 0 ? `<div class="meta">Host: ${esc(hostParts.join(' · '))}</div>` : ''
+    const moveMeta = moveWarning ? `<div class="warn">${esc(moveWarning)}</div>` : ''
     const codeBlock = lockedCode
       ? `<div class="code">${esc(code)}</div><input type="hidden" name="code" value="${esc(code)}">`
-      : `<input type="text" name="code" placeholder="Code (e.g. ABCD-1234)" value="${esc(code)}" autocomplete="one-time-code" required ${code ? '' : 'autofocus'}>`
+      : `<input type="text" name="code" placeholder="Code (e.g. ABCD-2345)" value="${esc(code)}" autocomplete="one-time-code" required ${code ? '' : 'autofocus'}>`
     const emailFocus = (lockedCode || code) && !email ? 'autofocus' : ''
     const passFocus = (lockedCode || code) && email ? 'autofocus' : ''
     return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
@@ -280,8 +350,8 @@ form{display:grid;gap:12px;width:320px}input,button{font:inherit;padding:10px;bo
 button{background:#eee;color:#111;cursor:pointer}.secondary{background:#1c1c1c;color:#eee}
 .actions{display:grid;grid-template-columns:1fr 1fr;gap:8px}.meta{color:#aaa;font-size:14px}
 .code{font:600 20px/1.2 ui-monospace,monospace;letter-spacing:2px;padding:10px;border-radius:8px;border:1px solid #333;background:#181818;text-align:center}
-p{color:#f77;margin:0}</style>
-<form method="post"><h2>Orca server sign-in</h2>${hostMeta}${codeBlock}${message ? `<p>${esc(message)}</p>` : ''}
+p{color:#f77;margin:0}.warn{color:#ffb84d;font-size:14px;border:1px solid #5a4a1f;background:#2a2313;border-radius:8px;padding:8px}</style>
+<form method="post"><h2>Orca server sign-in</h2>${hostMeta}${moveMeta}${codeBlock}${message ? `<p>${esc(message)}</p>` : ''}
 <input type="email" name="email" placeholder="Email" value="${esc(email)}" autocomplete="username" required ${emailFocus}>
 <input type="password" name="password" placeholder="Password" autocomplete="current-password" required ${passFocus}>
 <div class="actions"><button type="submit" name="action" value="approve">Approve</button>
@@ -319,6 +389,27 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
     to.searchParams.set('state', params.get('state'))
     res.writeHead(302, { location: to.toString() })
     res.end()
+  }
+
+  /** What the page says when the host is moving from another account. The client sends these only
+   *  for `orca auth login --switch`; an older client sends none and the page shows no warning. */
+  function moveWarningFor(row) {
+    let move = null
+    try {
+      move = row.move_context ? JSON.parse(row.move_context) : null
+    } catch {
+      move = null
+    }
+    if (!move || typeof move !== 'object') return null
+    const parts = []
+    if (typeof move.previousEmail === 'string' && move.previousEmail) {
+      parts.push(`This host is signed in as ${move.previousEmail}. Approving moves it to your account.`)
+    }
+    const bots = Array.isArray(move.linkedBotNames)
+      ? move.linkedBotNames.filter((name) => typeof name === 'string' && name)
+      : []
+    if (bots.length > 0) parts.push(`Bots linked to this host: ${bots.join(', ')}.`)
+    return parts.length > 0 ? parts.join(' ') : null
   }
 
   async function verifyServerSignIn(req, res, url, send) {
@@ -361,11 +452,13 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
           code: row.user_code,
           lockedCode: true,
           machineLabel: row.machine_label,
-          machinePlatform: row.machine_platform
+          machinePlatform: row.machine_platform,
+          moveWarning: moveWarningFor(row)
         })
       )
     }
 
+    assertSameSitePost(req)
     const action = String(params.get('action') ?? 'approve')
     if (action !== 'approve' && action !== 'deny') {
       return html(
@@ -440,6 +533,7 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
           lockedCode: true,
           machineLabel: row.machine_label,
           machinePlatform: row.machine_platform,
+          moveWarning: moveWarningFor(row),
           email: auth.email,
           message: auth.message
         })
@@ -447,14 +541,29 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
     }
 
     const redirectUri = new URL('/v1/desktop/auth/server-sign-in/code', issuer).toString()
-    const authCode = issueAuthCode({
-      userId: auth.user.id,
-      clientId: row.client_id,
-      challenge: row.code_challenge,
-      redirect: redirectUri,
-      state: row.state,
-      nonce: row.nonce
-    })
+    let authCode
+    try {
+      authCode = issueAuthCode({
+        userId: auth.user.id,
+        clientId: row.client_id,
+        challenge: row.code_challenge,
+        redirect: redirectUri,
+        state: row.state,
+        nonce: row.nonce
+      })
+    } catch (error) {
+      // The code map is full. Answer in the page the person is looking at, not in JSON.
+      if (!(error instanceof HttpError) || error.code !== 'busy') throw error
+      return html(
+        503,
+        serverResultPage({
+          title: 'Try again',
+          heading: 'Sign-in unavailable',
+          body: 'The sign-in service is busy right now. Start a new sign-in from your terminal in a moment.',
+          error: true
+        })
+      )
+    }
     if (!store.resolveServerSignIn(row.id, { status: 'approved', authCode, redirectUri, now: now() })) {
       codes.delete(authCode)
       return html(
@@ -478,7 +587,9 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
     )
   }
 
-  async function startServerSignIn(req) {
+  async function startServerSignIn(req, res) {
+    const ip = limitServerSignInStart(req, res)
+    assertPendingCapacity(ip, res)
     const body = await readJson(req)
     const reqClientId = body.clientId
     const codeChallenge = body.codeChallenge
@@ -503,11 +614,31 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
       const trimmed = value.trim()
       return trimmed ? trimmed.slice(0, max) : null
     }
-    const scope = optStr(body.scope)
+    const optStrList = (value, maxItems, max = 128) => {
+      if (value === undefined || value === null) return null
+      if (!Array.isArray(value)) throw new HttpError(400, 'bad_request')
+      const items = []
+      for (const item of value.slice(0, maxItems)) {
+        if (typeof item !== 'string') throw new HttpError(400, 'bad_request')
+        const trimmed = item.trim().slice(0, max)
+        if (trimmed) items.push(trimmed)
+      }
+      return items.length > 0 ? items : null
+    }
+    // `scope` and `localProfileId` are accepted from the client and ignored: this service issues
+    // full relay access for one account and has no local profile to bind.
     const nonce = optStr(body.nonce)
-    const localProfileId = optStr(body.localProfileId, 256)
     const machineLabel = optStr(body.machineLabel, 256)
     const machinePlatform = optStr(body.machinePlatform, 64)
+    // Only `orca auth login --switch` sends these; the page uses them to warn that the host is
+    // moving accounts. Caps match the ones the client applies before it sends them.
+    const moveContext = {
+      previousUserId: optStr(body.previousUserId, 256),
+      previousEmail: optStr(body.previousEmail, 256),
+      linkOwnerUserIds: optStrList(body.linkOwnerUserIds, 8),
+      linkedBotNames: optStrList(body.linkedBotNames, 5)
+    }
+    const hasMoveContext = Object.values(moveContext).some((value) => value !== null)
 
     store.purgeServerSignIns(now() - SERVER_SIGN_IN_RETENTION_MS)
     if (store.countPendingServerSignIns(now()) >= MAX_PENDING_CODES) throw new HttpError(503, 'busy')
@@ -526,13 +657,12 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
           claimTokenHash,
           userCode,
           clientId: reqClientId,
-          scope,
           codeChallenge,
           state,
           nonce,
-          localProfileId,
           machineLabel,
           machinePlatform,
+          moveContext: hasMoveContext ? JSON.stringify(moveContext) : null,
           now: now(),
           expiresAt
         })
@@ -542,6 +672,7 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
       }
     }
 
+    notePendingForClient(ip)
     const verificationUrl = new URL('/v1/server-sign-in/verify', issuer)
     verificationUrl.searchParams.set('code', row.user_code)
     log('server_sign_in_started', { clientId: reqClientId, machinePlatform: machinePlatform ?? undefined })
@@ -566,6 +697,10 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
     if (row.status === 'denied') return { status: 'denied' }
     if (row.expires_at <= now()) return { status: 'expired' }
     if (row.status === 'approved') {
+      // The code the exchange redeems is held in this process's memory. After a restart the row
+      // still says approved but nothing can redeem it, so say expired rather than hand the host a
+      // code that /v1/desktop/auth/session will reject.
+      if (!row.auth_code || !codes.has(row.auth_code)) return { status: 'expired' }
       return { status: 'approved', code: row.auth_code, redirectUri: row.redirect_uri }
     }
     return { status: 'pending' }
@@ -587,6 +722,8 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
     const body = await readJson(req)
 
     if (op === 'session') {
+      // Authorization codes live in this process's memory for their five minutes, so a restart
+      // between approval and exchange leaves poll reporting expired instead of approved.
       const entry = codes.get(body.code)
       codes.delete(body.code) // single use, even when the checks below fail
       const challenge = sha256b64u(String(body.codeVerifier ?? ''))
@@ -594,7 +731,6 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
         body.clientId === undefined ||
         body.clientId === null ||
         (typeof body.clientId === 'string' && allowedClientIds.has(body.clientId) && body.clientId === entry?.clientId)
-      const nonceMatches = !entry?.nonce || body.nonce === undefined || body.nonce === null || entry.nonce === body.nonce
       if (
         !entry ||
         entry.exp <= now() ||
@@ -602,7 +738,7 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
         entry.redirect !== body.redirectUri ||
         entry.challenge !== challenge ||
         (entry.state && entry.state !== body.state) ||
-        !nonceMatches
+        (entry.nonce && entry.nonce !== body.nonce)
       ) {
         throw new HttpError(400, 'invalid_grant')
       }
@@ -689,7 +825,7 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
         return await verifyServerSignIn(req, res, url, send)
       }
       if (req.method === 'POST' && path === '/v1/server-sign-in/requests') {
-        return send(201, await startServerSignIn(req))
+        return send(201, await startServerSignIn(req, res))
       }
       if (req.method === 'POST' && path === '/v1/server-sign-in/requests/poll') {
         return send(200, await pollServerSignIn(req))

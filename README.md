@@ -238,7 +238,9 @@ Headless hosts running `orca serve` can also sign in against this auth service (
 2. `orcad` probes `/v1/desktop/auth/clients/orca-server`, creates a pending request at
    `POST /v1/server-sign-in/requests`, and prints a verification URL and 8-character user code.
 3. Open the verification URL in any browser, sign in with email and password, and choose
-   **Approve** (or **Decline** to reject without entering a password).
+   **Approve** (or **Decline** to reject without entering a password). The page names the host
+   asking, and when `orca auth login --switch` moves a host that is signed in as someone else it
+   says which account it is moving from.
 4. `orcad` polls `/v1/server-sign-in/requests/poll`, exchanges the single-use authorization code
    with PKCE at `/v1/desktop/auth/session`, and fetches relay tokens from `/v1/desktop/auth/relay-token`.
 
