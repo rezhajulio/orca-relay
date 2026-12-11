@@ -25,6 +25,26 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
   replaced_by TEXT
 );
 CREATE INDEX IF NOT EXISTS refresh_family ON refresh_tokens(family_id);
+CREATE TABLE IF NOT EXISTS server_sign_in_requests (
+  id TEXT PRIMARY KEY,
+  claim_token_hash TEXT NOT NULL,
+  user_code TEXT NOT NULL UNIQUE,
+  client_id TEXT NOT NULL,
+  scope TEXT,
+  code_challenge TEXT NOT NULL,
+  state TEXT NOT NULL,
+  nonce TEXT,
+  local_profile_id TEXT,
+  machine_label TEXT,
+  machine_platform TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  auth_code TEXT,
+  redirect_uri TEXT,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS server_sign_in_expires ON server_sign_in_requests(expires_at);
 `
 
 /** Times are Unix milliseconds. Only token hashes are stored, never token values. */
@@ -63,7 +83,25 @@ export function openStore(path) {
     purgeTokens: db.prepare('DELETE FROM refresh_tokens WHERE expires_at < ?'),
     purgeFamilies: db.prepare(
       'DELETE FROM families WHERE (revoked_at IS NOT NULL AND revoked_at < ?) OR NOT EXISTS (SELECT 1 FROM refresh_tokens t WHERE t.family_id = families.id)'
-    )
+    ),
+    insertServerSignIn: db.prepare(
+      `INSERT INTO server_sign_in_requests (
+        id, claim_token_hash, user_code, client_id, scope, code_challenge, state, nonce,
+        local_profile_id, machine_label, machine_platform, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ),
+    serverSignInById: db.prepare('SELECT * FROM server_sign_in_requests WHERE id = ?'),
+    serverSignInByCode: db.prepare('SELECT * FROM server_sign_in_requests WHERE user_code = ?'),
+    countPendingServerSignIns: db.prepare(
+      "SELECT COUNT(*) AS n FROM server_sign_in_requests WHERE status = 'pending' AND expires_at > ?"
+    ),
+    resolveServerSignIn: db.prepare(
+      `UPDATE server_sign_in_requests
+       SET status = ?, auth_code = ?, redirect_uri = ?, resolved_at = ?
+       WHERE id = ? AND status = 'pending' AND expires_at > ?`
+    ),
+    deleteServerSignIn: db.prepare('DELETE FROM server_sign_in_requests WHERE id = ?'),
+    purgeServerSignIns: db.prepare('DELETE FROM server_sign_in_requests WHERE expires_at < ?')
   }
 
   return {
@@ -92,10 +130,36 @@ export function openStore(path) {
     refresh: (hash) => q.refresh.get(hash) ?? null,
     markRefreshUsed: (hash, now, replacedBy) => q.markUsed.run(now, replacedBy, hash),
     deleteRefresh: (hash) => q.deleteRefresh.run(hash),
-    /** Drops expired tokens, then revoked or token-less families. */
+    createServerSignIn(req) {
+      q.insertServerSignIn.run(
+        req.id,
+        req.claimTokenHash,
+        req.userCode,
+        req.clientId,
+        req.scope ?? null,
+        req.codeChallenge,
+        req.state,
+        req.nonce ?? null,
+        req.localProfileId ?? null,
+        req.machineLabel ?? null,
+        req.machinePlatform ?? null,
+        req.now,
+        req.expiresAt
+      )
+      return q.serverSignInById.get(req.id)
+    },
+    serverSignInById: (id) => q.serverSignInById.get(id) ?? null,
+    serverSignInByCode: (userCode) => q.serverSignInByCode.get(userCode) ?? null,
+    countPendingServerSignIns: (now) => q.countPendingServerSignIns.get(now).n,
+    resolveServerSignIn: (id, { status, authCode = null, redirectUri = null, now }) =>
+      Number(q.resolveServerSignIn.run(status, authCode, redirectUri, now, id, now).changes) === 1,
+    deleteServerSignIn: (id) => Number(q.deleteServerSignIn.run(id).changes) > 0,
+    purgeServerSignIns: (beforeMs) => q.purgeServerSignIns.run(beforeMs),
+    /** Drops expired tokens, then revoked or token-less families, and stale server sign-in requests. */
     purge(now, keepRevokedMs) {
       q.purgeTokens.run(now)
       q.purgeFamilies.run(now - keepRevokedMs)
+      q.purgeServerSignIns.run(now - Math.min(keepRevokedMs, 60 * 60 * 1000))
     }
   }
 }

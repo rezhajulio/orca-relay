@@ -229,6 +229,19 @@ needs a fresh sign-in.
 Each person uses their own desktop and account. A person with several desktops signs in on each
 with the same account.
 
+## Headless server sign-in (`orca auth login`)
+
+Headless hosts running `orca serve` can also sign in against this auth service (with
+`ORCA_CLOUD_API_URL=https://auth.example.com` and `ORCA_RELAY_URL=https://relay.example.com`):
+
+1. On the headless host, run `orca auth login` (and then `orca pair --mobile --relay`).
+2. `orcad` probes `/v1/desktop/auth/clients/orca-server`, creates a pending request at
+   `POST /v1/server-sign-in/requests`, and prints a verification URL and 8-character user code.
+3. Open the verification URL in any browser, sign in with email and password, and choose
+   **Approve** (or **Decline** to reject without entering a password).
+4. `orcad` polls `/v1/server-sign-in/requests/poll`, exchanges the single-use authorization code
+   with PKCE at `/v1/desktop/auth/session`, and fetches relay tokens from `/v1/desktop/auth/relay-token`.
+
 ## Configuration
 
 ### `.env` (written by `scripts/init-env.sh`, git-ignored)
@@ -250,6 +263,7 @@ with the same account.
 | `AUTH_ISSUER` | Public auth origin. Must match the relay's `ORCA_RELAY_AUTH_ISSUER` exactly. |
 | `AUTH_DATA_DIR` | Directory for `auth.sqlite`. `/data` in the container, on the `auth_data` volume. |
 | `AUTH_CLIENT_ID` | OAuth client id the desktop sends. Default `orca-desktop`. |
+| `AUTH_SERVER_CLIENT_ID` | Optional headless server client id(s) (comma-separated). `orca-server` is always accepted. |
 | `AUTH_TRUST_PROXY` | `1` behind nginx: the client address is the last `X-Forwarded-For` entry. |
 
 Passwords are stored as scrypt hashes. Refresh tokens are stored only as SHA-256 hashes.
