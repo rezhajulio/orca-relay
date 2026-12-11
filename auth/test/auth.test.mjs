@@ -388,6 +388,19 @@ describe('server sign-in', () => {
     })
   }
 
+  /** Starts a request as a caller at `ip`, so a test can show that limits are per address. */
+  const createFrom = (ip) =>
+    fetch(`${ctx.base}/v1/server-sign-in/requests`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': `198.51.100.1, ${ip}` },
+      body: JSON.stringify({
+        clientId: 'orca-server',
+        codeChallenge: pkce().challenge,
+        codeChallengeMethod: 'S256',
+        state: 'state-1'
+      })
+    })
+
   it('probes supported client IDs and rejects unknown clients', async () => {
     const okServer = await fetch(`${ctx.base}/v1/desktop/auth/clients/orca-server`)
     assert.equal(okServer.status, 200)
@@ -478,6 +491,7 @@ describe('server sign-in', () => {
       redirectUri: approvedBody.redirectUri,
       clientId: 'orca-server',
       state: p.state,
+      nonce: 'server-nonce',
       localProfileId: 'server-profile-1'
     })
     assert.equal(sessionRes.status, 200)
@@ -583,7 +597,8 @@ describe('server sign-in', () => {
       codeVerifier: p.verifier,
       redirectUri: approved.redirectUri,
       clientId: 'orca-server',
-      state: p.state
+      state: p.state,
+      nonce: 'server-nonce'
     })
     assert.equal(exchange.status, 400)
   })
@@ -654,7 +669,8 @@ describe('server sign-in', () => {
       codeVerifier: b64u(randomBytes(32)),
       redirectUri: approved.redirectUri,
       clientId: 'orca-server',
-      state: p.state
+      state: p.state,
+      nonce: 'server-nonce'
     })
     assert.equal(wrongVerifier.status, 400)
 
@@ -664,7 +680,8 @@ describe('server sign-in', () => {
       codeVerifier: p.verifier,
       redirectUri: approved.redirectUri,
       clientId: 'orca-server',
-      state: p.state
+      state: p.state,
+      nonce: 'server-nonce'
     })
     assert.equal(replay.status, 400)
   })
@@ -688,5 +705,156 @@ describe('server sign-in', () => {
         assert.equal(res.status, 400, `${endpoint} ${JSON.stringify(badBody)}`)
       }
     }
+  })
+
+  it('caps the pending requests one address may hold', async () => {
+    for (let i = 0; i < 5; i += 1) assert.equal((await createFrom('203.0.113.20')).status, 201)
+    const refused = await createFrom('203.0.113.20')
+    assert.equal(refused.status, 429)
+    assert.ok(Number(refused.headers.get('retry-after')) > 0)
+    // Another address is unaffected: the cap is per caller, not global.
+    assert.equal((await createFrom('203.0.113.21')).status, 201)
+  })
+
+  it('stops one address from starting requests without bound', async () => {
+    for (let i = 0; i < 5; i += 1) assert.equal((await createFrom('203.0.113.30')).status, 201)
+    // The pending window rolls over after the request lifetime, and each further start from the
+    // same address then waits: the throttle counts a start the way it counts a failed sign-in.
+    ctx.clock.t += 10 * 60 * 1000 + 1
+    assert.equal((await createFrom('203.0.113.30')).status, 201)
+    const throttled = await createFrom('203.0.113.30')
+    assert.equal(throttled.status, 429)
+    assert.ok(Number(throttled.headers.get('retry-after')) > 0)
+    assert.equal((await createFrom('203.0.113.31')).status, 201)
+  })
+
+  it('refuses to start a request when the pending pool is full', async () => {
+    const challenge = pkce().challenge
+    for (let i = 0; i < 1000; i += 1) {
+      ctx.store.createServerSignIn({
+        id: `seed-${i}`,
+        claimTokenHash: `seed-hash-${i}`,
+        userCode: `SEED-${String(i).padStart(4, '0')}`,
+        clientId: 'orca-server',
+        codeChallenge: challenge,
+        state: 'seed-state',
+        now: ctx.clock.t,
+        expiresAt: ctx.clock.t + 10 * 60 * 1000
+      })
+    }
+    const res = await createFrom('203.0.113.40')
+    assert.equal(res.status, 503)
+    assert.deepEqual(await res.json(), { error: 'busy' })
+  })
+
+  it('lets exactly one of approve and deny resolve a request', async () => {
+    const { res, p } = await startRequest()
+    const started = await res.json()
+    const [approved, denied] = await Promise.all([
+      submitVerify({ code: started.userCode, action: 'approve', email: 'alice@example.com', password: PASSWORD }),
+      submitVerify({ code: started.userCode, action: 'deny' })
+    ])
+    assert.deepEqual([approved.status, denied.status].sort(), [200, 410])
+    const polled = await (
+      await serverPost('requests/poll', { requestId: started.requestId, claimToken: started.claimToken })
+    ).json()
+    if (polled.status === 'approved') {
+      // Whichever won, the code handed out must be the one the winner's flow can redeem.
+      const exchange = await post('session', {
+        code: polled.code,
+        codeVerifier: p.verifier,
+        redirectUri: polled.redirectUri,
+        clientId: 'orca-server',
+        state: p.state,
+        nonce: 'server-nonce'
+      })
+      assert.equal(exchange.status, 200)
+    } else {
+      assert.deepEqual(polled, { status: 'denied' })
+    }
+  })
+
+  it('leaves nothing redeemable when a close races an approve', async () => {
+    const { res } = await startRequest()
+    const started = await res.json()
+    const [approved, closed] = await Promise.all([
+      submitVerify({ code: started.userCode, action: 'approve', email: 'alice@example.com', password: PASSWORD }),
+      serverPost('requests/close', { requestId: started.requestId, claimToken: started.claimToken })
+    ])
+    assert.equal(closed.status, 200)
+    assert.ok([200, 410].includes(approved.status), String(approved.status))
+    // Whatever the order, a closed request is gone and cannot be polled or closed again.
+    assert.equal(
+      (await serverPost('requests/poll', { requestId: started.requestId, claimToken: started.claimToken })).status,
+      404
+    )
+    assert.equal(
+      (await serverPost('requests/close', { requestId: started.requestId, claimToken: started.claimToken })).status,
+      404
+    )
+  })
+
+  it('rejects a verification post that comes from another site', async () => {
+    const { res } = await startRequest()
+    const started = await res.json()
+    const postForm = (headers) =>
+      fetch(`${ctx.base}/v1/server-sign-in/verify`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers },
+        body: new URLSearchParams({ code: started.userCode, action: 'deny' })
+      })
+
+    assert.equal((await postForm({ origin: 'https://evil.example' })).status, 403)
+    assert.equal((await postForm({ referer: 'https://evil.example/page' })).status, 403)
+    // Nothing was declined, so the third party achieved nothing.
+    assert.deepEqual(
+      await (await serverPost('requests/poll', { requestId: started.requestId, claimToken: started.claimToken })).json(),
+      { status: 'pending' }
+    )
+    // A post from the approval page itself still declines.
+    assert.equal((await postForm({ origin: ISSUER })).status, 200)
+  })
+
+  it('warns on the approval page when the host is moving accounts', async () => {
+    const { res } = await startRequest({ previousEmail: 'old@example.com', linkedBotNames: ['bot-alpha', 'bot<beta>'] })
+    const started = await res.json()
+    const page = await (await fetch(`${ctx.base}/v1/server-sign-in/verify?code=${started.userCode}`)).text()
+    assert.match(page, /signed in as old@example\.com/)
+    assert.ok(page.includes('bot-alpha'))
+    assert.ok(page.includes('bot&#60;beta&#62;'))
+
+    const { res: plainRes } = await startRequest({
+      previousUserId: null,
+      previousEmail: null,
+      linkOwnerUserIds: null,
+      linkedBotNames: null
+    })
+    const plain = await plainRes.json()
+    const plainPage = await (await fetch(`${ctx.base}/v1/server-sign-in/verify?code=${plain.userCode}`)).text()
+    assert.ok(!plainPage.includes('signed in as'))
+  })
+
+  it('reports approved as expired once its code can no longer be redeemed', async () => {
+    const { res, p } = await startRequest()
+    const started = await res.json()
+    await submitVerify({ code: started.userCode, action: 'approve', email: 'alice@example.com', password: PASSWORD })
+    const first = await (
+      await serverPost('requests/poll', { requestId: started.requestId, claimToken: started.claimToken })
+    ).json()
+    assert.equal(first.status, 'approved')
+    const exchange = await post('session', {
+      code: first.code,
+      codeVerifier: p.verifier,
+      redirectUri: first.redirectUri,
+      clientId: 'orca-server',
+      state: p.state,
+      nonce: 'server-nonce'
+    })
+    assert.equal(exchange.status, 200)
+    // The code is spent, which is what a restart between approval and exchange also looks like.
+    assert.deepEqual(
+      await (await serverPost('requests/poll', { requestId: started.requestId, claimToken: started.claimToken })).json(),
+      { status: 'expired' }
+    )
   })
 })
