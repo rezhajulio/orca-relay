@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
-import { createApp } from '../src/app.mjs'
+import { createApp, addressKey } from '../src/app.mjs'
 import { hashPassword, signJwt, verifyJwt } from '../src/crypto.mjs'
 import { openStore } from '../src/store.mjs'
 
@@ -716,6 +716,77 @@ describe('server sign-in', () => {
     assert.equal((await createFrom('203.0.113.21')).status, 201)
   })
 
+  it('releases the pending slot when a request resolves', async () => {
+    const ip = '203.0.113.50'
+    // Five start-approve cycles in a row, the shape of a host running `orca auth login --switch`
+    // repeatedly. Each approval must hand its slot back.
+    for (let i = 0; i < 5; i += 1) {
+      const started = await (await createFrom(ip)).json()
+      assert.equal(
+        (await submitVerify({ code: started.userCode, action: 'approve', email: 'alice@example.com', password: PASSWORD }))
+          .status,
+        200
+      )
+    }
+    // A sixth start only succeeds if the five resolved requests gave their slots back.
+    assert.equal((await createFrom(ip)).status, 201)
+  })
+
+  it('releases the pending slot when a request is denied or closed', async () => {
+    const deniedIp = '203.0.113.51'
+    const denied = []
+    for (let i = 0; i < 5; i += 1) denied.push(await (await createFrom(deniedIp)).json())
+    assert.equal((await submitVerify({ code: denied[0].userCode, action: 'deny' })).status, 200)
+    assert.equal((await createFrom(deniedIp)).status, 201)
+
+    const closedIp = '203.0.113.52'
+    const closed = []
+    for (let i = 0; i < 5; i += 1) closed.push(await (await createFrom(closedIp)).json())
+    const close = await serverPost('requests/close', { requestId: closed[0].requestId, claimToken: closed[0].claimToken })
+    assert.equal(close.status, 200)
+    assert.equal((await createFrom(closedIp)).status, 201)
+  })
+
+  it('counts per-address limits on the IPv6 /64', async () => {
+    // Five requests from one address fill the cap for the whole /64, so an address elsewhere in
+    // the same prefix is the same caller.
+    for (let i = 0; i < 5; i += 1) assert.equal((await createFrom('2001:db8:7:1::1')).status, 201)
+    assert.equal((await createFrom('2001:db8:7:1::abcd')).status, 429)
+    // A neighbouring /64 is a different caller.
+    assert.equal((await createFrom('2001:db8:7:2::1')).status, 201)
+  })
+
+  it('counts the login throttle on the IPv6 /64 but leaves IPv4 per address', async () => {
+    for (let i = 0; i < 10; i += 1) {
+      const bad = await login(`nobody${i}@example.com`, 'wrong', { ...pkce(), ip: '2001:db8:8:1::1' })
+      assert.equal(bad.res.status, 401)
+    }
+    const samePrefix = await login('other@example.com', 'wrong', { ...pkce(), ip: '2001:db8:8:1::99' })
+    assert.equal(samePrefix.res.status, 429)
+    const otherPrefix = await login('other@example.com', 'wrong', { ...pkce(), ip: '2001:db8:8:2::1' })
+    assert.equal(otherPrefix.res.status, 401)
+
+    // IPv4 keeps its existing behaviour: one address failing does not spend another's budget.
+    for (let i = 0; i < 10; i += 1) {
+      const bad = await login(`v4-nobody${i}@example.com`, 'wrong', { ...pkce(), ip: '198.18.0.1' })
+      assert.equal(bad.res.status, 401)
+    }
+    const otherAddress = await login('v4-other@example.com', 'wrong', { ...pkce(), ip: '198.18.0.2' })
+    assert.equal(otherAddress.res.status, 401)
+  })
+
+  it('keys an IPv4-mapped IPv6 peer by its IPv4 address', () => {
+    assert.equal(addressKey('2001:db8:0:1::5'), '2001:db8:0:1/64')
+    assert.equal(addressKey('2001:DB8:0:1:ffff::9'), '2001:db8:0:1/64')
+    assert.notEqual(addressKey('2001:db8:0:1::5'), addressKey('2001:db8:0:2::5'))
+    assert.equal(addressKey('203.0.113.9'), '203.0.113.9')
+    assert.equal(addressKey('::ffff:203.0.113.9'), '203.0.113.9')
+    assert.equal(addressKey('fe80::1%eth0'), 'fe80:0:0:0/64')
+    assert.equal(addressKey('::1'), '0:0:0:0/64')
+    assert.equal(addressKey(''), 'unknown')
+    assert.equal(addressKey('not-an-address'), 'not-an-address')
+  })
+
   it('stops one address from starting requests without bound', async () => {
     for (let i = 0; i < 5; i += 1) assert.equal((await createFrom('203.0.113.30')).status, 201)
     // The pending window rolls over after the request lifetime, and each further start from the
@@ -819,9 +890,23 @@ describe('server sign-in', () => {
     const { res } = await startRequest({ previousEmail: 'old@example.com', linkedBotNames: ['bot-alpha', 'bot<beta>'] })
     const started = await res.json()
     const page = await (await fetch(`${ctx.base}/v1/server-sign-in/verify?code=${started.userCode}`)).text()
-    assert.match(page, /signed in as old@example\.com/)
+    // The starter is unauthenticated, so the page attributes the claim to the host rather than
+    // stating it as fact.
+    assert.match(page, /This host reports it is signed in as old@example\.com/)
+    assert.ok(!page.includes('This host is signed in as'))
+    assert.ok(page.includes('The host reports these bots are linked'))
     assert.ok(page.includes('bot-alpha'))
     assert.ok(page.includes('bot&#60;beta&#62;'))
+
+    // The caps still bound what the page renders: 256 characters per field, five bot names.
+    const long = await (
+      await startRequest({ previousEmail: 'a'.repeat(300), linkedBotNames: ['b1', 'b2', 'b3', 'b4', 'b5', 'b6', 'b7'] })
+    ).res.json()
+    const longPage = await (await fetch(`${ctx.base}/v1/server-sign-in/verify?code=${long.userCode}`)).text()
+    assert.ok(longPage.includes(`signed in as ${'a'.repeat(256)}.`))
+    assert.ok(!longPage.includes('a'.repeat(257)))
+    assert.ok(longPage.includes('b5'))
+    assert.ok(!longPage.includes('b6'))
 
     const { res: plainRes } = await startRequest({
       previousUserId: null,

@@ -49,6 +49,59 @@ function normalizeUserCode(raw) {
   return `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`
 }
 
+/** Expands a textual IPv6 address to its eight 16-bit groups, or null when it is not one. */
+function ipv6Groups(address) {
+  if (!/^[0-9a-f:.]+$/.test(address)) return null
+  let text = address
+  // An embedded dotted quad stands for the last two groups (::ffff:192.0.2.1).
+  const quad = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text)
+  if (quad) {
+    const octets = quad.slice(1).map(Number)
+    if (octets.some((n) => n > 255)) return null
+    const high = ((octets[0] << 8) | octets[1]).toString(16)
+    const low = ((octets[2] << 8) | octets[3]).toString(16)
+    text = `${text.slice(0, quad.index)}${high}:${low}`
+  }
+  const halves = text.split('::')
+  if (halves.length > 2) return null
+  const parse = (parts) => {
+    const groups = []
+    for (const part of parts) {
+      if (!/^[0-9a-f]{1,4}$/.test(part)) return null
+      groups.push(parseInt(part, 16))
+    }
+    return groups
+  }
+  const head = parse(halves[0] ? halves[0].split(':') : [])
+  if (!head) return null
+  if (halves.length === 1) return head.length === 8 ? head : null
+  const tail = parse(halves[1] ? halves[1].split(':') : [])
+  if (!tail) return null
+  const missing = 8 - head.length - tail.length
+  if (missing < 1) return null
+  return [...head, ...Array(missing).fill(0), ...tail]
+}
+
+/** The key a per-address limit is counted against. IPv6 collapses to its /64, because one client
+ *  can take any address inside its prefix for free. IPv4 keeps the address, where a host behind
+ *  NAT already shares one. An IPv4-mapped IPv6 peer is an IPv4 client and keeps its IPv4 address;
+ *  keying it by /64 would put every IPv4 client in the same bucket. */
+export function addressKey(address) {
+  const raw = String(address ?? '').trim().toLowerCase()
+  if (!raw) return 'unknown'
+  const text = raw.includes('%') ? raw.slice(0, raw.indexOf('%')) : raw
+  if (!text.includes(':')) return text
+  const groups = ipv6Groups(text)
+  if (!groups) return text
+  // ::ffff:a.b.c.d is an IPv4 client on a dual-stack socket. Keying it by /64 would put every
+  // IPv4 client in one bucket, so it keeps its IPv4 address.
+  const mapped = groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff
+  if (mapped) {
+    return [groups[6] >> 8, groups[6] & 255, groups[7] >> 8, groups[7] & 255].join('.')
+  }
+  return `${groups.slice(0, 4).map((group) => group.toString(16)).join(':')}/64`
+}
+
 class HttpError extends Error {
   constructor(status, code) {
     super(code)
@@ -85,8 +138,13 @@ export function createApp({
   const startThrottle = new LoginThrottle(now)
   const codes = new Map()
   // Pending server sign-ins per client address. Kept in memory on purpose: a restart only forgets
-  // the counts, and the rows themselves expire on their own.
+  // the counts, and the rows themselves expire on their own. Each bucket holds the ids of the
+  // requests still open from that address, so a slot comes back the moment one resolves or closes
+  // instead of waiting for the window to roll over.
   const pendingByClient = new Map()
+  // The bucket a pending request was counted in, so an approval or close frees the right one even
+  // when the person resolving it posts from another address.
+  const pendingClientByRequest = new Map()
   let dummyHash
 
   const nowS = () => Math.floor(now() / 1000)
@@ -176,6 +234,11 @@ export function createApp({
     return req.socket.remoteAddress ?? 'unknown'
   }
 
+  /** What a per-address limit counts against. An IPv6 client can move anywhere inside its /64 at
+   *  no cost, so the limit follows the /64; IPv4 stays per address, where a host behind NAT
+   *  already shares one. */
+  const clientKey = (req) => addressKey(clientIp(req))
+
   async function readBody(req) {
     let raw = ''
     for await (const chunk of req) {
@@ -240,7 +303,8 @@ button{background:#eee;color:#111;cursor:pointer}p{color:#f77;margin:0}</style>
     const password = String(params.get('password') ?? '')
     params.delete('password')
     const ip = clientIp(req)
-    const wait = throttle.check(ip, email)
+    const key = addressKey(ip)
+    const wait = throttle.check(key, email)
     if (wait > 0) {
       res.setHeader('retry-after', String(Math.ceil(wait / 1000)))
       return { status: 429, message: 'Too many attempts. Try again later.', email, ip }
@@ -251,7 +315,7 @@ button{background:#eee;color:#111;cursor:pointer}p{color:#f77;margin:0}</style>
     dummyHash ??= await hashPassword(randomToken(8))
     const valid = await verifyPassword(user?.password_hash ?? dummyHash, password)
     if (!user || user.disabled || !valid) {
-      throttle.failure(ip, email)
+      throttle.failure(key, email)
       log('login_failed', { email, ip })
       return { status: 401, message: 'Wrong email or password.', email, ip }
     }
@@ -268,43 +332,70 @@ button{background:#eee;color:#111;cursor:pointer}p{color:#f77;margin:0}</style>
 
   /** Counts a request start against the caller's address the way a failed sign-in counts, so a loop
    *  of unauthenticated POSTs cannot fill the pending pool. The account key is scoped to the
-   *  address: one busy host must not delay anyone else's sign-in. */
+   *  address: one busy host must not delay anyone else's sign-in. The count happens before the body
+   *  is validated, so a start rejected for a bad body still spends the caller's budget; that is
+   *  intended, because the limit is on how often one address may open the endpoint. */
   function limitServerSignInStart(req, res) {
-    const ip = clientIp(req)
-    const account = `server-sign-in:${ip}`
-    const wait = startThrottle.check(ip, account)
+    const key = clientKey(req)
+    const account = `server-sign-in:${key}`
+    const wait = startThrottle.check(key, account)
     if (wait > 0) {
       res.setHeader('retry-after', String(Math.ceil(wait / 1000)))
       throw new HttpError(429, 'too_many_requests')
     }
-    startThrottle.failure(ip, account)
-    return ip
+    startThrottle.failure(key, account)
+    return key
+  }
+
+  /** Drops a bucket and the request ids that pointed at it. */
+  function forgetPendingClient(key, entry) {
+    pendingByClient.delete(key)
+    for (const requestId of entry.ids) pendingClientByRequest.delete(requestId)
   }
 
   /** Pending requests this address started inside the current request lifetime. */
-  function assertPendingCapacity(ip, res) {
-    const entry = pendingByClient.get(ip)
+  function assertPendingCapacity(key, res) {
+    const entry = pendingByClient.get(key)
     if (!entry) return
     const elapsed = now() - entry.first
     if (elapsed >= SERVER_SIGN_IN_TTL_S * 1000) {
-      pendingByClient.delete(ip)
+      forgetPendingClient(key, entry)
       return
     }
-    if (entry.count < MAX_PENDING_PER_CLIENT) return
-    // The address gets its slots back as its pending requests expire.
+    if (entry.ids.size < MAX_PENDING_PER_CLIENT) return
+    // A slot comes back when its request resolves or closes; a request nobody resolves holds its
+    // slot until this window ends.
     res.setHeader('retry-after', String(Math.ceil((SERVER_SIGN_IN_TTL_S * 1000 - elapsed) / 1000)))
     throw new HttpError(429, 'too_many_requests')
   }
 
-  function notePendingForClient(ip) {
+  function notePendingForClient(key, requestId) {
     const at = now()
-    const entry = pendingByClient.get(ip)
+    const entry = pendingByClient.get(key)
     if (!entry || at - entry.first >= SERVER_SIGN_IN_TTL_S * 1000) {
-      if (pendingByClient.size >= 10_000) pendingByClient.delete(pendingByClient.keys().next().value)
-      pendingByClient.set(ip, { count: 1, first: at })
-      return
+      if (entry) forgetPendingClient(key, entry)
+      // A memory guard, not a fairness rule: at ten thousand tracked addresses the oldest bucket is
+      // dropped, so its open requests stop counting and their resolutions free nothing.
+      if (pendingByClient.size >= 10_000) {
+        const [oldestKey, oldest] = pendingByClient.entries().next().value
+        forgetPendingClient(oldestKey, oldest)
+      }
+      pendingByClient.set(key, { first: at, ids: new Set([requestId]) })
+    } else {
+      entry.ids.add(requestId)
     }
-    entry.count += 1
+    pendingClientByRequest.set(requestId, key)
+  }
+
+  /** Frees the slot a resolved or closed request held. */
+  function releasePendingForClient(requestId) {
+    const key = pendingClientByRequest.get(requestId)
+    if (key === undefined) return
+    pendingClientByRequest.delete(requestId)
+    const entry = pendingByClient.get(key)
+    if (!entry) return
+    entry.ids.delete(requestId)
+    if (entry.ids.size === 0) pendingByClient.delete(key)
   }
 
   /** A form post from another site must not approve or cancel a pending sign-in. Browsers send
@@ -392,7 +483,9 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
   }
 
   /** What the page says when the host is moving from another account. The client sends these only
-   *  for `orca auth login --switch`; an older client sends none and the page shows no warning. */
+   *  for `orca auth login --switch`; an older client sends none and the page shows no warning.
+   *  Nothing here is verified: an unauthenticated caller starts the request and supplies the values,
+   *  so the page must attribute them to the host instead of stating them as fact. */
   function moveWarningFor(row) {
     let move = null
     try {
@@ -403,12 +496,12 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
     if (!move || typeof move !== 'object') return null
     const parts = []
     if (typeof move.previousEmail === 'string' && move.previousEmail) {
-      parts.push(`This host is signed in as ${move.previousEmail}. Approving moves it to your account.`)
+      parts.push(`This host reports it is signed in as ${move.previousEmail}. Approving moves it to your account.`)
     }
     const bots = Array.isArray(move.linkedBotNames)
       ? move.linkedBotNames.filter((name) => typeof name === 'string' && name)
       : []
-    if (bots.length > 0) parts.push(`Bots linked to this host: ${bots.join(', ')}.`)
+    if (bots.length > 0) parts.push(`The host reports these bots are linked: ${bots.join(', ')}.`)
     return parts.length > 0 ? parts.join(' ') : null
   }
 
@@ -514,6 +607,7 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
         )
       }
       log('server_sign_in_denied', { clientId: row.client_id, ip: clientIp(req) })
+      releasePendingForClient(row.id)
       return html(
         200,
         serverResultPage({
@@ -577,6 +671,7 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
       )
     }
     log('login_ok', { email: auth.email, ip: auth.ip, clientId: row.client_id })
+    releasePendingForClient(row.id)
     return html(
       200,
       serverResultPage({
@@ -588,8 +683,8 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
   }
 
   async function startServerSignIn(req, res) {
-    const ip = limitServerSignInStart(req, res)
-    assertPendingCapacity(ip, res)
+    const key = limitServerSignInStart(req, res)
+    assertPendingCapacity(key, res)
     const body = await readJson(req)
     const reqClientId = body.clientId
     const codeChallenge = body.codeChallenge
@@ -672,7 +767,7 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
       }
     }
 
-    notePendingForClient(ip)
+    notePendingForClient(key, row.id)
     const verificationUrl = new URL('/v1/server-sign-in/verify', issuer)
     verificationUrl.searchParams.set('code', row.user_code)
     log('server_sign_in_started', { clientId: reqClientId, machinePlatform: machinePlatform ?? undefined })
@@ -714,7 +809,7 @@ main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin
     const row = store.serverSignInById(body.requestId)
     if (!validClaimToken(row, body.claimToken)) throw new HttpError(404, 'not_found')
     if (row.auth_code) codes.delete(row.auth_code)
-    store.deleteServerSignIn(row.id)
+    if (store.deleteServerSignIn(row.id)) releasePendingForClient(row.id)
     return { ok: true }
   }
 
