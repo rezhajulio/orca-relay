@@ -28,6 +28,7 @@ const { server, kid, purge } = createApp({
   privateKey: createPrivateKey(env('AUTH_SIGNING_KEY').replace(/\\n/g, '\n')),
   issuer,
   clientId: env('AUTH_CLIENT_ID', 'orca-desktop'),
+  serverClientId: env('AUTH_SERVER_CLIENT_ID', 'orca-server'),
   orgName: env('AUTH_ORG_NAME', 'Orca Relay'),
   trustProxy: env('AUTH_TRUST_PROXY', '0') === '1',
   // Event name and fields only. Passwords and tokens never reach a log line.

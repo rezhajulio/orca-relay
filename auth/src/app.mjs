@@ -2,7 +2,7 @@
 // Wire contract mirrors stablyai/orca:
 //   desktop: src/main/orca-profiles/cloud-auth/profile-cloud-client.ts
 //   relay:   cloud/apps/relay/src/authentication/relay-token-verifier.ts
-import { createHash, createPublicKey } from 'node:crypto'
+import { createHash, createPublicKey, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { hashPassword, randomToken, sha256b64u, signJwt, verifyJwt, verifyPassword } from './crypto.mjs'
 import { LoginThrottle } from './throttle.mjs'
@@ -13,16 +13,39 @@ const RELAY_TTL_S = 15 * 60
 // The desktop retries a refresh whose reply was lost, for up to this long after first use.
 const REFRESH_GRACE_MS = 60 * 1000
 const CODE_TTL_MS = 5 * 60 * 1000
+const SERVER_SIGN_IN_TTL_S = 10 * 60
+const SERVER_SIGN_IN_INTERVAL_S = 3
+const SERVER_SIGN_IN_RETENTION_MS = 60 * 60 * 1000
 const MAX_PENDING_CODES = 1000
 const MAX_BODY = 64 * 1024
 const LOOPBACK_CALLBACK = /^http:\/\/127\.0\.0\.1:\d{1,5}\/auth\/callback$/
 const B64U = /^[A-Za-z0-9_-]+$/
+// 32 unambiguous uppercase characters so randomBytes(8) indices have zero modulo bias.
+const USER_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 // Browsers also check a form's redirect target against form-action, so the desktop's loopback
 // callback must be listed or the sign-in submit is blocked after the password is accepted.
 const LOGIN_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' http://127.0.0.1:*; frame-ancestors 'none'"
+const VERIFY_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
+
+function generateUserCode() {
+  const bytes = randomBytes(8)
+  let out = ''
+  for (let i = 0; i < 8; i += 1) {
+    if (i === 4) out += '-'
+    out += USER_CODE_ALPHABET[bytes[i] & 31]
+  }
+  return out
+}
+
+function normalizeUserCode(raw) {
+  const cleaned = String(raw ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
+  if (cleaned.length !== 8) return ''
+  return `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`
+}
 
 class HttpError extends Error {
   constructor(status, code) {
@@ -37,6 +60,7 @@ export function createApp({
   privateKey,
   issuer,
   clientId = 'orca-desktop',
+  serverClientId = 'orca-server',
   orgName = 'Orca Relay',
   trustProxy = false,
   now = Date.now,
@@ -46,6 +70,13 @@ export function createApp({
   const jwk = publicKey.export({ format: 'jwk' })
   const kid = sha256b64u(publicKey.export({ type: 'spki', format: 'der' })).slice(0, 16)
   const jwks = { keys: [{ ...jwk, kid, alg: 'ES256', use: 'sig' }] }
+  const allowedClientIds = new Set([
+    'orca-server',
+    clientId,
+    ...(Array.isArray(serverClientId) ? serverClientId : String(serverClientId ?? '').split(','))
+      .map((s) => s.trim())
+      .filter(Boolean)
+  ])
   const throttle = new LoginThrottle(now)
   const codes = new Map()
   let dummyHash
@@ -188,12 +219,15 @@ button{background:#eee;color:#111;cursor:pointer}p{color:#f77;margin:0}</style>
     }
   }
 
-  async function authorize(req, res, url, send) {
-    const params = req.method === 'POST' ? new URLSearchParams(await readBody(req)) : url.searchParams
-    validateAuthorize(params)
-    const html = (status, message) => send(status, loginPage(params, message), 'text/html; charset=utf-8')
-    if (req.method !== 'POST') return html(200)
+  function issueAuthCode(entry) {
+    for (const [code, existing] of codes) if (existing.exp <= now()) codes.delete(code)
+    if (codes.size >= MAX_PENDING_CODES) throw new HttpError(503, 'busy')
+    const code = randomToken(32)
+    codes.set(code, { ...entry, exp: now() + CODE_TTL_MS })
+    return code
+  }
 
+  async function verifyFormLogin(req, res, params) {
     const email = String(params.get('email') ?? '').trim().toLowerCase()
     const password = String(params.get('password') ?? '')
     params.delete('password')
@@ -201,7 +235,7 @@ button{background:#eee;color:#111;cursor:pointer}p{color:#f77;margin:0}</style>
     const wait = throttle.check(ip, email)
     if (wait > 0) {
       res.setHeader('retry-after', String(Math.ceil(wait / 1000)))
-      return html(429, 'Too many attempts. Try again later.')
+      return { status: 429, message: 'Too many attempts. Try again later.', email, ip }
     }
 
     const user = email ? store.userByEmail(email) : null
@@ -211,27 +245,342 @@ button{background:#eee;color:#111;cursor:pointer}p{color:#f77;margin:0}</style>
     if (!user || user.disabled || !valid) {
       throttle.failure(ip, email)
       log('login_failed', { email, ip })
-      return html(401, 'Wrong email or password.')
+      return { status: 401, message: 'Wrong email or password.', email, ip }
     }
     throttle.success(email)
+    return { status: 200, user, email, ip }
+  }
 
-    for (const [code, entry] of codes) if (entry.exp <= now()) codes.delete(code)
-    if (codes.size >= MAX_PENDING_CODES) throw new HttpError(503, 'busy')
-    const code = randomToken(32)
-    codes.set(code, {
-      userId: user.id,
+  function validClaimToken(row, claimToken) {
+    if (!row || typeof claimToken !== 'string' || !claimToken) return false
+    const actual = Buffer.from(sha256b64u(claimToken))
+    const expected = Buffer.from(row.claim_token_hash)
+    return actual.length === expected.length && timingSafeEqual(actual, expected)
+  }
+
+  function serverVerifyPage({
+    code = '',
+    lockedCode = false,
+    machineLabel = null,
+    machinePlatform = null,
+    email = '',
+    message = ''
+  }) {
+    const hostParts = [machineLabel, machinePlatform].filter(Boolean)
+    const hostMeta = hostParts.length > 0 ? `<div class="meta">Host: ${esc(hostParts.join(' · '))}</div>` : ''
+    const codeBlock = lockedCode
+      ? `<div class="code">${esc(code)}</div><input type="hidden" name="code" value="${esc(code)}">`
+      : `<input type="text" name="code" placeholder="Code (e.g. ABCD-1234)" value="${esc(code)}" autocomplete="one-time-code" required ${code ? '' : 'autofocus'}>`
+    const emailFocus = (lockedCode || code) && !email ? 'autofocus' : ''
+    const passFocus = (lockedCode || code) && email ? 'autofocus' : ''
+    return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Orca server sign-in</title>
+<style>body{font:16px system-ui;background:#111;color:#eee;display:grid;place-items:center;height:100vh;margin:0}
+form{display:grid;gap:12px;width:320px}input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #444;background:#1c1c1c;color:#eee}
+button{background:#eee;color:#111;cursor:pointer}.secondary{background:#1c1c1c;color:#eee}
+.actions{display:grid;grid-template-columns:1fr 1fr;gap:8px}.meta{color:#aaa;font-size:14px}
+.code{font:600 20px/1.2 ui-monospace,monospace;letter-spacing:2px;padding:10px;border-radius:8px;border:1px solid #333;background:#181818;text-align:center}
+p{color:#f77;margin:0}</style>
+<form method="post"><h2>Orca server sign-in</h2>${hostMeta}${codeBlock}${message ? `<p>${esc(message)}</p>` : ''}
+<input type="email" name="email" placeholder="Email" value="${esc(email)}" autocomplete="username" required ${emailFocus}>
+<input type="password" name="password" placeholder="Password" autocomplete="current-password" required ${passFocus}>
+<div class="actions"><button type="submit" name="action" value="approve">Approve</button>
+<button type="submit" name="action" value="deny" class="secondary" formnovalidate>Decline</button></div></form>`
+  }
+
+  function serverResultPage({ title, heading, body, error = false }) {
+    return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>${esc(title)}</title>
+<style>body{font:16px system-ui;background:#111;color:#eee;display:grid;place-items:center;height:100vh;margin:0}
+main{display:grid;gap:12px;width:320px}p{color:${error ? '#f77' : '#bbb'};margin:0}</style>
+<main><h2>${esc(heading)}</h2><p>${esc(body)}</p></main>`
+  }
+
+  async function authorize(req, res, url, send) {
+    const params = req.method === 'POST' ? new URLSearchParams(await readBody(req)) : url.searchParams
+    validateAuthorize(params)
+    const html = (status, message) => send(status, loginPage(params, message), 'text/html; charset=utf-8')
+    if (req.method !== 'POST') return html(200)
+
+    const auth = await verifyFormLogin(req, res, params)
+    if (auth.status !== 200) return html(auth.status, auth.message)
+
+    const code = issueAuthCode({
+      userId: auth.user.id,
+      clientId: params.get('client_id') ?? clientId,
       challenge: params.get('code_challenge'),
       redirect: params.get('redirect_uri'),
       state: params.get('state'),
-      nonce: params.get('nonce'),
-      exp: now() + CODE_TTL_MS
+      nonce: params.get('nonce')
     })
-    log('login_ok', { email, ip })
+    log('login_ok', { email: auth.email, ip: auth.ip })
     const to = new URL(params.get('redirect_uri'))
     to.searchParams.set('code', code)
     to.searchParams.set('state', params.get('state'))
     res.writeHead(302, { location: to.toString() })
     res.end()
+  }
+
+  async function verifyServerSignIn(req, res, url, send) {
+    const html = (status, body) => send(status, body, 'text/html; charset=utf-8', VERIFY_CSP)
+    const params = req.method === 'POST' ? new URLSearchParams(await readBody(req)) : url.searchParams
+    const rawCode = params.get('code')
+    const code = normalizeUserCode(rawCode)
+
+    if (req.method === 'GET') {
+      if (!rawCode?.trim()) return html(200, serverVerifyPage({}))
+      const row = code ? store.serverSignInByCode(code) : null
+      if (!row) {
+        return html(
+          404,
+          serverResultPage({
+            title: 'Invalid code',
+            heading: 'Sign-in unavailable',
+            body: 'Sign-in code not found or invalid.',
+            error: true
+          })
+        )
+      }
+      if (row.status !== 'pending' || row.expires_at <= now()) {
+        return html(
+          410,
+          serverResultPage({
+            title: 'Code unavailable',
+            heading: 'Sign-in unavailable',
+            body:
+              row.expires_at <= now()
+                ? 'This sign-in code has expired. Start a new sign-in from your terminal.'
+                : 'This sign-in request has already been resolved.',
+            error: true
+          })
+        )
+      }
+      return html(
+        200,
+        serverVerifyPage({
+          code: row.user_code,
+          lockedCode: true,
+          machineLabel: row.machine_label,
+          machinePlatform: row.machine_platform
+        })
+      )
+    }
+
+    const action = String(params.get('action') ?? 'approve')
+    if (action !== 'approve' && action !== 'deny') {
+      return html(
+        400,
+        serverResultPage({
+          title: 'Invalid request',
+          heading: 'Invalid request',
+          body: 'Unsupported sign-in action.',
+          error: true
+        })
+      )
+    }
+
+    const row = code ? store.serverSignInByCode(code) : null
+    if (!row) {
+      return html(
+        404,
+        serverResultPage({
+          title: 'Invalid code',
+          heading: 'Sign-in unavailable',
+          body: 'Sign-in code not found or invalid.',
+          error: true
+        })
+      )
+    }
+    if (row.status !== 'pending' || row.expires_at <= now()) {
+      return html(
+        410,
+        serverResultPage({
+          title: 'Code unavailable',
+          heading: 'Sign-in unavailable',
+          body:
+            row.expires_at <= now()
+              ? 'This sign-in code has expired. Start a new sign-in from your terminal.'
+              : 'This sign-in request has already been resolved.',
+          error: true
+        })
+      )
+    }
+
+    if (action === 'deny') {
+      // Declining does not require a password so a user can immediately reject an unwanted prompt;
+      // userCode has ~40 bits of entropy (32^8) and a 10-minute lifetime.
+      if (!store.resolveServerSignIn(row.id, { status: 'denied', now: now() })) {
+        return html(
+          410,
+          serverResultPage({
+            title: 'Code unavailable',
+            heading: 'Sign-in unavailable',
+            body: 'This sign-in request has expired or was already resolved.',
+            error: true
+          })
+        )
+      }
+      log('server_sign_in_denied', { clientId: row.client_id, ip: clientIp(req) })
+      return html(
+        200,
+        serverResultPage({
+          title: 'Sign-in declined',
+          heading: 'Declined',
+          body: 'Sign-in request declined — you can close this tab.'
+        })
+      )
+    }
+
+    const auth = await verifyFormLogin(req, res, params)
+    if (auth.status !== 200) {
+      return html(
+        auth.status,
+        serverVerifyPage({
+          code: row.user_code,
+          lockedCode: true,
+          machineLabel: row.machine_label,
+          machinePlatform: row.machine_platform,
+          email: auth.email,
+          message: auth.message
+        })
+      )
+    }
+
+    const redirectUri = new URL('/v1/desktop/auth/server-sign-in/code', issuer).toString()
+    const authCode = issueAuthCode({
+      userId: auth.user.id,
+      clientId: row.client_id,
+      challenge: row.code_challenge,
+      redirect: redirectUri,
+      state: row.state,
+      nonce: row.nonce
+    })
+    if (!store.resolveServerSignIn(row.id, { status: 'approved', authCode, redirectUri, now: now() })) {
+      codes.delete(authCode)
+      return html(
+        410,
+        serverResultPage({
+          title: 'Code unavailable',
+          heading: 'Sign-in unavailable',
+          body: 'This sign-in request has expired or was already resolved.',
+          error: true
+        })
+      )
+    }
+    log('login_ok', { email: auth.email, ip: auth.ip, clientId: row.client_id })
+    return html(
+      200,
+      serverResultPage({
+        title: 'Sign-in approved',
+        heading: 'Approved',
+        body: 'Approved — you can return to your terminal and close this tab.'
+      })
+    )
+  }
+
+  async function startServerSignIn(req) {
+    const body = await readJson(req)
+    const reqClientId = body.clientId
+    const codeChallenge = body.codeChallenge
+    const codeChallengeMethod = body.codeChallengeMethod
+    const state = body.state
+    if (
+      typeof reqClientId !== 'string' ||
+      !allowedClientIds.has(reqClientId) ||
+      typeof codeChallenge !== 'string' ||
+      codeChallenge.length === 0 ||
+      codeChallenge.length > 512 ||
+      codeChallengeMethod !== 'S256' ||
+      typeof state !== 'string' ||
+      state.length === 0 ||
+      state.length > 512
+    ) {
+      throw new HttpError(400, 'bad_request')
+    }
+    const optStr = (value, max = 512) => {
+      if (value === undefined || value === null) return null
+      if (typeof value !== 'string') throw new HttpError(400, 'bad_request')
+      const trimmed = value.trim()
+      return trimmed ? trimmed.slice(0, max) : null
+    }
+    const scope = optStr(body.scope)
+    const nonce = optStr(body.nonce)
+    const localProfileId = optStr(body.localProfileId, 256)
+    const machineLabel = optStr(body.machineLabel, 256)
+    const machinePlatform = optStr(body.machinePlatform, 64)
+
+    store.purgeServerSignIns(now() - SERVER_SIGN_IN_RETENTION_MS)
+    if (store.countPendingServerSignIns(now()) >= MAX_PENDING_CODES) throw new HttpError(503, 'busy')
+
+    const requestId = randomToken(24)
+    const claimToken = randomToken(32)
+    const claimTokenHash = sha256b64u(claimToken)
+    const expiresAt = now() + SERVER_SIGN_IN_TTL_S * 1000
+
+    let row
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const userCode = generateUserCode()
+      try {
+        row = store.createServerSignIn({
+          id: requestId,
+          claimTokenHash,
+          userCode,
+          clientId: reqClientId,
+          scope,
+          codeChallenge,
+          state,
+          nonce,
+          localProfileId,
+          machineLabel,
+          machinePlatform,
+          now: now(),
+          expiresAt
+        })
+        break
+      } catch (err) {
+        if (attempt === 4 || !String(err?.message ?? '').includes('UNIQUE')) throw err
+      }
+    }
+
+    const verificationUrl = new URL('/v1/server-sign-in/verify', issuer)
+    verificationUrl.searchParams.set('code', row.user_code)
+    log('server_sign_in_started', { clientId: reqClientId, machinePlatform: machinePlatform ?? undefined })
+
+    return {
+      requestId: row.id,
+      claimToken,
+      userCode: row.user_code,
+      verificationUrl: verificationUrl.toString(),
+      intervalSeconds: SERVER_SIGN_IN_INTERVAL_S,
+      expiresInSeconds: SERVER_SIGN_IN_TTL_S
+    }
+  }
+
+  async function pollServerSignIn(req) {
+    const body = await readJson(req)
+    if (typeof body.requestId !== 'string' || !body.requestId || typeof body.claimToken !== 'string' || !body.claimToken) {
+      throw new HttpError(400, 'bad_request')
+    }
+    const row = store.serverSignInById(body.requestId)
+    if (!validClaimToken(row, body.claimToken)) throw new HttpError(404, 'not_found')
+    if (row.status === 'denied') return { status: 'denied' }
+    if (row.expires_at <= now()) return { status: 'expired' }
+    if (row.status === 'approved') {
+      return { status: 'approved', code: row.auth_code, redirectUri: row.redirect_uri }
+    }
+    return { status: 'pending' }
+  }
+
+  async function closeServerSignIn(req) {
+    const body = await readJson(req)
+    if (typeof body.requestId !== 'string' || !body.requestId || typeof body.claimToken !== 'string' || !body.claimToken) {
+      throw new HttpError(400, 'bad_request')
+    }
+    const row = store.serverSignInById(body.requestId)
+    if (!validClaimToken(row, body.claimToken)) throw new HttpError(404, 'not_found')
+    if (row.auth_code) codes.delete(row.auth_code)
+    store.deleteServerSignIn(row.id)
+    return { ok: true }
   }
 
   async function api(req, op) {
@@ -241,13 +590,19 @@ button{background:#eee;color:#111;cursor:pointer}p{color:#f77;margin:0}</style>
       const entry = codes.get(body.code)
       codes.delete(body.code) // single use, even when the checks below fail
       const challenge = sha256b64u(String(body.codeVerifier ?? ''))
+      const clientMatches =
+        body.clientId === undefined ||
+        body.clientId === null ||
+        (typeof body.clientId === 'string' && allowedClientIds.has(body.clientId) && body.clientId === entry?.clientId)
+      const nonceMatches = !entry?.nonce || body.nonce === undefined || body.nonce === null || entry.nonce === body.nonce
       if (
         !entry ||
         entry.exp <= now() ||
+        !clientMatches ||
         entry.redirect !== body.redirectUri ||
         entry.challenge !== challenge ||
         (entry.state && entry.state !== body.state) ||
-        (entry.nonce && entry.nonce !== body.nonce)
+        !nonceMatches
       ) {
         throw new HttpError(400, 'invalid_grant')
       }
@@ -301,13 +656,13 @@ button{background:#eee;color:#111;cursor:pointer}p{color:#f77;margin:0}</style>
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x')
-    const send = (status, body, type = 'application/json') => {
+    const send = (status, body, type = 'application/json', csp = LOGIN_CSP) => {
       res.writeHead(status, {
         'content-type': type,
         'cache-control': 'no-store',
         'referrer-policy': 'no-referrer',
         'x-content-type-options': 'nosniff',
-        ...(type.startsWith('text/html') ? { 'content-security-policy': LOGIN_CSP } : {})
+        ...(type.startsWith('text/html') ? { 'content-security-policy': csp } : {})
       })
       res.end(type === 'application/json' ? JSON.stringify(body) : body)
     }
@@ -317,6 +672,30 @@ button{background:#eee;color:#111;cursor:pointer}p{color:#f77;margin:0}</style>
       if (path === '/.well-known/jwks.json') return send(200, jwks)
       if (path === '/v1/desktop/auth/authorize' && (req.method === 'GET' || req.method === 'POST')) {
         return await authorize(req, res, url, send)
+      }
+      if (req.method === 'GET' && path.startsWith('/v1/desktop/auth/clients/')) {
+        const segment = path.slice('/v1/desktop/auth/clients/'.length)
+        if (!segment || segment.includes('/')) throw new HttpError(404, 'not_found')
+        let requestedClientId
+        try {
+          requestedClientId = decodeURIComponent(segment)
+        } catch {
+          throw new HttpError(400, 'bad_request')
+        }
+        if (!allowedClientIds.has(requestedClientId)) throw new HttpError(404, 'not_found')
+        return send(200, { ok: true, clientId: requestedClientId })
+      }
+      if (path === '/v1/server-sign-in/verify' && (req.method === 'GET' || req.method === 'POST')) {
+        return await verifyServerSignIn(req, res, url, send)
+      }
+      if (req.method === 'POST' && path === '/v1/server-sign-in/requests') {
+        return send(201, await startServerSignIn(req))
+      }
+      if (req.method === 'POST' && path === '/v1/server-sign-in/requests/poll') {
+        return send(200, await pollServerSignIn(req))
+      }
+      if (req.method === 'POST' && path === '/v1/server-sign-in/requests/close') {
+        return send(200, await closeServerSignIn(req))
       }
       if (req.method !== 'POST' || !path.startsWith('/v1/desktop/auth/')) throw new HttpError(404, 'not_found')
       return send(200, await api(req, path.slice('/v1/desktop/auth/'.length)))

@@ -350,3 +350,343 @@ describe('administration effects', () => {
     assert.equal((await post('capabilities', {}, b.accessToken)).status, 200)
   })
 })
+
+describe('server sign-in', () => {
+  const serverPost = (path, body) =>
+    fetch(`${ctx.base}/v1/server-sign-in/${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    })
+
+  async function startRequest(overrides = {}) {
+    const p = pkce()
+    const res = await serverPost('requests', {
+      clientId: 'orca-server',
+      scope: 'relay',
+      codeChallenge: p.challenge,
+      codeChallengeMethod: 'S256',
+      state: p.state,
+      nonce: 'server-nonce',
+      localProfileId: 'server-profile-1',
+      machineLabel: 'steammachine',
+      machinePlatform: 'linux',
+      previousUserId: 'prev-user',
+      previousEmail: 'prev@example.com',
+      linkOwnerUserIds: ['owner-1'],
+      linkedBotNames: ['bot-alpha'],
+      ...overrides
+    })
+    return { res, p }
+  }
+
+  async function submitVerify(body, ip = '203.0.113.10') {
+    return fetch(`${ctx.base}/v1/server-sign-in/verify`, {
+      method: 'POST',
+      headers: { 'x-forwarded-for': `198.51.100.1, ${ip}` },
+      body: new URLSearchParams(body)
+    })
+  }
+
+  it('probes supported client IDs and rejects unknown clients', async () => {
+    const okServer = await fetch(`${ctx.base}/v1/desktop/auth/clients/orca-server`)
+    assert.equal(okServer.status, 200)
+    assert.deepEqual(await okServer.json(), { ok: true, clientId: 'orca-server' })
+
+    const okDesktop = await fetch(`${ctx.base}/v1/desktop/auth/clients/orca-desktop`)
+    assert.equal(okDesktop.status, 200)
+    assert.deepEqual(await okDesktop.json(), { ok: true, clientId: 'orca-desktop' })
+
+    for (const path of ['unknown-client', '', 'orca-server/extra']) {
+      const res = await fetch(`${ctx.base}/v1/desktop/auth/clients/${path}`)
+      assert.equal(res.status, 404, path)
+    }
+
+    // Custom AUTH_SERVER_CLIENT_ID passed via createApp options is also accepted.
+    const custom = await start({ serverClientId: 'custom-headless-client' })
+    try {
+      const res = await fetch(`${custom.base}/v1/desktop/auth/clients/custom-headless-client`)
+      assert.equal(res.status, 200)
+      assert.deepEqual(await res.json(), { ok: true, clientId: 'custom-headless-client' })
+    } finally {
+      await new Promise((resolve) => custom.server.close(resolve))
+      custom.server.closeAllConnections?.()
+      custom.store.close()
+      rmSync(custom.dir, { recursive: true, force: true })
+    }
+  })
+
+  it('completes the full headless sign-in flow through session exchange and relay token', async () => {
+    const { res: startRes, p } = await startRequest({ machineLabel: 'steam<machine>' })
+    assert.equal(startRes.status, 201)
+    const started = await startRes.json()
+    assert.ok(started.requestId)
+    assert.ok(started.claimToken)
+    assert.match(started.userCode, /^[A-Z0-9]{4}-[A-Z0-9]{4}$/)
+    assert.ok(Number.isFinite(started.intervalSeconds) && started.intervalSeconds > 0)
+    assert.ok(Number.isFinite(started.expiresInSeconds) && started.expiresInSeconds > 0)
+
+    const verifyUrl = new URL(started.verificationUrl)
+    assert.equal(verifyUrl.origin, ISSUER)
+    assert.equal(verifyUrl.pathname, '/v1/server-sign-in/verify')
+    assert.equal(verifyUrl.searchParams.get('code'), started.userCode)
+
+    // Initial poll is pending.
+    const pending = await serverPost('requests/poll', { requestId: started.requestId, claimToken: started.claimToken })
+    assert.equal(pending.status, 200)
+    assert.deepEqual(await pending.json(), { status: 'pending' })
+
+    // Verification page renders safely with strict CSP and escaped machine label.
+    const pageRes = await fetch(`${ctx.base}${verifyUrl.pathname}${verifyUrl.search}`)
+    assert.equal(pageRes.status, 200)
+    const csp = pageRes.headers.get('content-security-policy')
+    assert.match(csp, /form-action 'self'/)
+    assert.match(csp, /default-src 'none'/)
+    const pageHtml = await pageRes.text()
+    assert.ok(pageHtml.includes(started.userCode))
+    assert.ok(pageHtml.includes('steam&#60;machine&#62;'))
+    assert.ok(!pageHtml.includes('steam<machine>'))
+    assert.ok(pageHtml.includes('linux'))
+
+    // GET without ?code= renders an editable code input.
+    const blankPage = await fetch(`${ctx.base}/v1/server-sign-in/verify`)
+    assert.equal(blankPage.status, 200)
+    assert.match(await blankPage.text(), /name="code"/)
+
+    // Approve using normalized (lowercase, no hyphen) userCode.
+    const approveRes = await submitVerify({
+      code: started.userCode.toLowerCase().replace('-', ''),
+      action: 'approve',
+      email: 'alice@example.com',
+      password: PASSWORD
+    })
+    assert.equal(approveRes.status, 200)
+    assert.match(await approveRes.text(), /Approved/)
+
+    // Poll returns approved with code and redirectUri.
+    const approved = await serverPost('requests/poll', { requestId: started.requestId, claimToken: started.claimToken })
+    assert.equal(approved.status, 200)
+    const approvedBody = await approved.json()
+    assert.equal(approvedBody.status, 'approved')
+    assert.ok(approvedBody.code)
+    assert.equal(approvedBody.redirectUri, `${ISSUER}/v1/desktop/auth/server-sign-in/code`)
+
+    // Exchange code at /v1/desktop/auth/session with clientId: orca-server.
+    const sessionRes = await post('session', {
+      code: approvedBody.code,
+      codeVerifier: p.verifier,
+      redirectUri: approvedBody.redirectUri,
+      clientId: 'orca-server',
+      state: p.state,
+      localProfileId: 'server-profile-1'
+    })
+    assert.equal(sessionRes.status, 200)
+    const sessionBody = await sessionRes.json()
+    assert.equal(sessionBody.cloud.email, 'alice@example.com')
+
+    // Obtain relay token with the access token.
+    const hostKey = randomBytes(32)
+    const relayHostId = createHash('sha256').update(hostKey).digest('base64url').slice(0, 16)
+    const relayRes = await post(
+      'relay-token',
+      { relayHostId, hostPublicKeyB64: hostKey.toString('base64') },
+      sessionBody.accessToken
+    )
+    assert.equal(relayRes.status, 200)
+    const { relayToken } = await relayRes.json()
+    const claims = verifyJwt(ctx.publicKey, relayToken, ctx.clock.t / 1000)
+    assert.equal(claims.iss, ISSUER)
+    assert.equal(claims.aud, 'orca-relay')
+    assert.equal(claims.purpose, 'host-control')
+    assert.equal(claims.relayHostId, relayHostId)
+    assert.equal(claims.sub, ctx.users['alice@example.com'].id)
+
+    // Refresh works on the server sign-in session as well.
+    const refreshed = await post('refresh', { refreshToken: sessionBody.refreshToken })
+    assert.equal(refreshed.status, 200)
+  })
+
+  it('supports declining a request and blocks subsequent approval', async () => {
+    const { res } = await startRequest()
+    const started = await res.json()
+
+    const denyRes = await submitVerify({ code: started.userCode, action: 'deny' })
+    assert.equal(denyRes.status, 200)
+    assert.match(await denyRes.text(), /Declined/)
+
+    const polled = await serverPost('requests/poll', { requestId: started.requestId, claimToken: started.claimToken })
+    assert.equal(polled.status, 200)
+    assert.deepEqual(await polled.json(), { status: 'denied' })
+
+    const retryApprove = await submitVerify({
+      code: started.userCode,
+      action: 'approve',
+      email: 'alice@example.com',
+      password: PASSWORD
+    })
+    assert.equal(retryApprove.status, 410)
+  })
+
+  it('reports expired requests and rejects verification after expiry', async () => {
+    const { res } = await startRequest()
+    const started = await res.json()
+    ctx.clock.t += started.expiresInSeconds * 1000 + 1
+
+    const polled = await serverPost('requests/poll', { requestId: started.requestId, claimToken: started.claimToken })
+    assert.equal(polled.status, 200)
+    assert.deepEqual(await polled.json(), { status: 'expired' })
+
+    const getRes = await fetch(`${ctx.base}/v1/server-sign-in/verify?code=${started.userCode}`)
+    assert.equal(getRes.status, 410)
+
+    const postRes = await submitVerify({
+      code: started.userCode,
+      action: 'approve',
+      email: 'alice@example.com',
+      password: PASSWORD
+    })
+    assert.equal(postRes.status, 410)
+  })
+
+  it('closes/cancels requests and prevents exchanging cancelled codes', async () => {
+    const { res, p } = await startRequest()
+    const started = await res.json()
+
+    const closeRes = await serverPost('requests/close', { requestId: started.requestId, claimToken: started.claimToken })
+    assert.equal(closeRes.status, 200)
+    assert.deepEqual(await closeRes.json(), { ok: true })
+
+    assert.equal(
+      (await serverPost('requests/poll', { requestId: started.requestId, claimToken: started.claimToken })).status,
+      404
+    )
+    assert.equal(
+      (await serverPost('requests/close', { requestId: started.requestId, claimToken: started.claimToken })).status,
+      404
+    )
+    assert.equal((await fetch(`${ctx.base}/v1/server-sign-in/verify?code=${started.userCode}`)).status, 404)
+
+    // Closing an already-approved request also invalidates its unspent auth code.
+    const { res: res2 } = await startRequest()
+    const started2 = await res2.json()
+    await submitVerify({ code: started2.userCode, action: 'approve', email: 'alice@example.com', password: PASSWORD })
+    const approved = await (
+      await serverPost('requests/poll', { requestId: started2.requestId, claimToken: started2.claimToken })
+    ).json()
+    assert.equal(approved.status, 'approved')
+    assert.equal(
+      (await serverPost('requests/close', { requestId: started2.requestId, claimToken: started2.claimToken })).status,
+      200
+    )
+    const exchange = await post('session', {
+      code: approved.code,
+      codeVerifier: p.verifier,
+      redirectUri: approved.redirectUri,
+      clientId: 'orca-server',
+      state: p.state
+    })
+    assert.equal(exchange.status, 400)
+  })
+
+  it('enforces claimToken checks, login throttling, disabled users, PKCE, and single-use codes', async () => {
+    const { res, p } = await startRequest()
+    const started = await res.json()
+
+    // Wrong claimToken or unknown requestId returns 404 on poll and close.
+    assert.equal((await serverPost('requests/poll', { requestId: started.requestId, claimToken: 'wrong' })).status, 404)
+    assert.equal((await serverPost('requests/poll', { requestId: 'unknown', claimToken: started.claimToken })).status, 404)
+    assert.equal((await serverPost('requests/close', { requestId: started.requestId, claimToken: 'wrong' })).status, 404)
+
+    // Disabled user cannot approve.
+    ctx.store.setDisabled(ctx.users['bob@example.com'].id, true)
+    const disabledRes = await submitVerify(
+      { code: started.userCode, action: 'approve', email: 'bob@example.com', password: PASSWORD },
+      '192.0.2.70'
+    )
+    assert.equal(disabledRes.status, 401)
+    assert.deepEqual(
+      await (await serverPost('requests/poll', { requestId: started.requestId, claimToken: started.claimToken })).json(),
+      { status: 'pending' }
+    )
+
+    // Wrong password triggers IP throttling (10 failures across distinct accounts) and account delay.
+    for (let i = 0; i < 10; i += 1) {
+      const bad = await submitVerify(
+        { code: started.userCode, action: 'approve', email: `nobody${i}@example.com`, password: 'wrong' },
+        '192.0.2.71'
+      )
+      assert.equal(bad.status, 401)
+    }
+    const throttledIp = await submitVerify(
+      { code: started.userCode, action: 'approve', email: 'alice@example.com', password: PASSWORD },
+      '192.0.2.71'
+    )
+    assert.equal(throttledIp.status, 429)
+    assert.ok(Number(throttledIp.headers.get('retry-after')) > 0)
+
+    // Repeated failures for one account across distinct IPs trigger exponential account delay.
+    for (let i = 0; i < 6; i += 1) {
+      const bad = await submitVerify(
+        { code: started.userCode, action: 'approve', email: 'alice@example.com', password: 'wrong' },
+        `192.0.2.${80 + i}`
+      )
+      assert.equal(bad.status, 401)
+    }
+    const throttledAccount = await submitVerify(
+      { code: started.userCode, action: 'approve', email: 'alice@example.com', password: PASSWORD },
+      '192.0.2.99'
+    )
+    assert.equal(throttledAccount.status, 429)
+    ctx.clock.t += 60_000
+
+    // Approve once backoff passes, then verify wrong codeVerifier spends the single-use code.
+    const approvedRes = await submitVerify(
+      { code: started.userCode, action: 'approve', email: 'alice@example.com', password: PASSWORD },
+      '192.0.2.99'
+    )
+    assert.equal(approvedRes.status, 200)
+    const approved = await (
+      await serverPost('requests/poll', { requestId: started.requestId, claimToken: started.claimToken })
+    ).json()
+
+    const wrongVerifier = await post('session', {
+      code: approved.code,
+      codeVerifier: b64u(randomBytes(32)),
+      redirectUri: approved.redirectUri,
+      clientId: 'orca-server',
+      state: p.state
+    })
+    assert.equal(wrongVerifier.status, 400)
+
+    // Single-use code cannot be replayed even with the right verifier.
+    const replay = await post('session', {
+      code: approved.code,
+      codeVerifier: p.verifier,
+      redirectUri: approved.redirectUri,
+      clientId: 'orca-server',
+      state: p.state
+    })
+    assert.equal(replay.status, 400)
+  })
+
+  it('rejects invalid or malformed server-sign-in inputs with 4xx', async () => {
+    for (const badReq of [
+      {},
+      { clientId: 'unknown', codeChallenge: pkce().challenge, codeChallengeMethod: 'S256', state: 's' },
+      { clientId: 'orca-server', codeChallenge: '', codeChallengeMethod: 'S256', state: 's' },
+      { clientId: 'orca-server', codeChallenge: pkce().challenge, codeChallengeMethod: 'plain', state: 's' },
+      { clientId: 'orca-server', codeChallenge: pkce().challenge, codeChallengeMethod: 'S256', state: '' },
+      { clientId: 'orca-server', codeChallenge: pkce().challenge, codeChallengeMethod: 'S256', state: 's', machineLabel: 123 }
+    ]) {
+      const res = await serverPost('requests', badReq)
+      assert.equal(res.status, 400, JSON.stringify(badReq))
+    }
+
+    for (const endpoint of ['requests/poll', 'requests/close']) {
+      for (const badBody of [{}, { requestId: 123, claimToken: 'x' }, { requestId: 'x', claimToken: {} }]) {
+        const res = await serverPost(endpoint, badBody)
+        assert.equal(res.status, 400, `${endpoint} ${JSON.stringify(badBody)}`)
+      }
+    }
+  })
+})
