@@ -22,6 +22,9 @@ services:
       AUTH_SIGNING_KEY: ${AUTH_SIGNING_KEY:?run scripts/init-env.sh}
       AUTH_ISSUER: https://${AUTH_DOMAIN:?run scripts/init-env.sh}
       AUTH_ORG_NAME: ${AUTH_ORG_NAME:-Orca Relay}
+      # Optional OAuth client ids; unset keeps the built-in defaults.
+      AUTH_CLIENT_ID: ${AUTH_CLIENT_ID:-orca-desktop}
+      AUTH_SERVER_CLIENT_ID: ${AUTH_SERVER_CLIENT_ID:-orca-server}
       # Behind nginx: trust the client address nginx appends to X-Forwarded-For.
       AUTH_TRUST_PROXY: "1"
     volumes:
