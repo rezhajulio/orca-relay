@@ -853,7 +853,8 @@ describe('server sign-in', () => {
       serverPost('requests/close', { requestId: started.requestId, claimToken: started.claimToken })
     ])
     assert.equal(closed.status, 200)
-    assert.ok([200, 410].includes(approved.status), String(approved.status))
+    // 404 when close deleted the row before approve read it; 410 when close won mid-verification.
+    assert.ok([200, 404, 410].includes(approved.status), String(approved.status))
     // Whatever the order, a closed request is gone and cannot be polled or closed again.
     assert.equal(
       (await serverPost('requests/poll', { requestId: started.requestId, claimToken: started.claimToken })).status,

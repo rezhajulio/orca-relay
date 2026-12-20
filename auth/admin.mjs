@@ -1,5 +1,6 @@
 // User administration. Run inside the container:
-//   docker compose exec auth bun admin.mjs <command>
+//   docker compose exec auth /app/auth-admin <command>
+// (or locally with `bun admin.mjs <command>`)
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Writable } from 'node:stream'

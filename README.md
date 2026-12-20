@@ -7,7 +7,8 @@ their own email and password.
 - **Relay:** the official relay from [`stablyai/orca`](https://github.com/stablyai/orca)
   (`cloud/apps/relay`, MIT), built unmodified from a pinned release commit.
 - **Sign-in:** a small Bun service in this repo (`auth/`) that stands in for Orca Cloud's private
-  sign-in. No dependencies, SQLite storage, per-user accounts, revocable sessions.
+  sign-in. No dependencies, SQLite storage, per-user accounts, revocable sessions, compiled ahead of
+  time with `bun compile --trim`.
 - **Edge:** the nginx and certbot that already run on the host.
 
 ## Scope and caveats
@@ -351,7 +352,7 @@ After a pin change:
 
 ```sh
 cd auth
-bun test        # Bun 1.4.5, no dependencies
+bun test        # Bun 1.5.0, no dependencies
 ```
 
 The tests cover the PKCE exchange, relay token claims, per-user isolation, refresh rotation and
