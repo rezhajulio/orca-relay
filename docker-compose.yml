@@ -50,7 +50,7 @@ services:
     build:
       # tag + checksum: BuildKit fetches the release tag and refuses to build if it no longer
       # points at this exact commit.
-      context: "https://github.com/stablyai/orca.git?tag=v1.4.322&checksum=c5ec58c36a9a914e56abd73b93273a5717efbe80&subdir=cloud"
+      context: "https://github.com/stablyai/orca.git?tag=v1.4.324&checksum=d785a30f152398afcc3be6f59f7c3c41b3a38d4c&subdir=cloud"
       dockerfile: apps/relay/Dockerfile
     restart: unless-stopped
     depends_on:
